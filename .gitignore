@@ -1,0 +1,10 @@
+build/
+build-*/
+dist/
+.DS_Store
+*.swp
+*.ppm
+*.png
+.vscode/
+.idea/
+compile_commands.json

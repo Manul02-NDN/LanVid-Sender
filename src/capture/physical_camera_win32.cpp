@@ -1,0 +1,600 @@
+#include "capture/physical_camera.hpp"
+
+#if defined(_WIN32)
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <windows.h>
+#include <dshow.h>
+#include <mfapi.h>
+#include <mferror.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <thread>
+
+namespace lvs {
+
+namespace {
+
+std::string wide_to_utf8(const wchar_t* ws) {
+    if (!ws || !*ws) return {};
+    const int n = ::WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string out(size_t(n - 1), '\0');
+    ::WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+void copy_cstr(char* dst, size_t cap, const char* src) noexcept {
+    if (!dst || cap == 0u) return;
+    std::snprintf(dst, cap, "%s", src ? src : "");
+}
+
+struct ComMfInitScope {
+    bool com_ok = false;
+    bool mf_ok  = false;
+    ComMfInitScope() {
+        const HRESULT hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        com_ok = (hr == S_OK || hr == S_FALSE);
+        mf_ok  = SUCCEEDED(::MFStartup(MF_VERSION, MFSTARTUP_LITE));
+    }
+    ~ComMfInitScope() {
+        if (mf_ok) ::MFShutdown();
+        if (com_ok) ::CoUninitialize();
+    }
+};
+
+const char* subtype_to_short_name(const GUID& sub) noexcept {
+    if (IsEqualGUID(sub, MFVideoFormat_NV12))  return "NV12";
+    if (IsEqualGUID(sub, MFVideoFormat_YUY2))  return "YUY2";
+    if (IsEqualGUID(sub, MFVideoFormat_I420) || IsEqualGUID(sub, MFVideoFormat_IYUV)) return "I420";
+    if (IsEqualGUID(sub, MFVideoFormat_MJPG))  return "MJPG";
+    if (IsEqualGUID(sub, MFVideoFormat_RGB32) || IsEqualGUID(sub, MFVideoFormat_ARGB32)) return "RGB32";
+    return "RAW";
+}
+
+int subtype_latency_priority(const GUID& sub) noexcept {
+    if (IsEqualGUID(sub, MFVideoFormat_NV12))  return 0;
+    if (IsEqualGUID(sub, MFVideoFormat_I420) || IsEqualGUID(sub, MFVideoFormat_IYUV)) return 1;
+    if (IsEqualGUID(sub, MFVideoFormat_YUY2))  return 2;
+    if (IsEqualGUID(sub, MFVideoFormat_RGB32) || IsEqualGUID(sub, MFVideoFormat_ARGB32)) return 3;
+    if (IsEqualGUID(sub, MFVideoFormat_MJPG))  return 4;
+    return 8;
+}
+
+class Win32MfCameraBackend final : public IPhysicalCameraBackend {
+public:
+    Win32MfCameraBackend(std::string device_id, int slot_index)
+        : device_id_(std::move(device_id)), slot_index_(slot_index) {}
+
+    ~Win32MfCameraBackend() override { stop(); }
+
+    bool start(int req_width, int req_height, int req_fps, CapturedI420Callback on_frame) override {
+        stop();
+        req_w_   = std::clamp(req_width > 0 ? req_width : 1920, 160, 3840);
+        req_h_   = std::clamp(req_height > 0 ? req_height : 1080, 90, 2160);
+        req_fps_ = std::clamp(req_fps > 0 ? req_fps : 60, 10, 120);
+        cb_      = std::move(on_frame);
+
+        running_.store(true, std::memory_order_release);
+        reconnecting_.store(false, std::memory_order_release);
+        worker_ = std::thread(&Win32MfCameraBackend::capture_loop, this);
+        return true;
+    }
+
+    void stop() override {
+        running_.store(false, std::memory_order_release);
+        if (worker_.joinable()) worker_.join();
+        reconnecting_.store(false, std::memory_order_release);
+    }
+
+    bool is_running() const noexcept override { return running_.load(std::memory_order_acquire); }
+    bool is_reconnecting() const noexcept override { return reconnecting_.load(std::memory_order_acquire); }
+
+    std::string friendly_name() const override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return friendly_name_.empty() ? device_id_ : friendly_name_;
+    }
+
+    void apply_optical_control(const OpticalControlReq& req) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        pending_opt_     = req;
+        has_pending_opt_ = true;
+    }
+
+private:
+    enum class OutFmt { NV12, YUY2, RGB32 };
+
+    struct OpenSession {
+        IMFMediaSource*   source    = nullptr;
+        IMFSourceReader*  reader    = nullptr;
+        IAMCameraControl* cam_ctrl  = nullptr;
+        OutFmt            out_fmt   = OutFmt::NV12;
+        int               width     = 0;
+        int               height    = 0;
+        int               stride    = 0;
+
+        void close() noexcept {
+            if (cam_ctrl) { cam_ctrl->Release(); cam_ctrl = nullptr; }
+            if (reader)   { reader->Release();   reader   = nullptr; }
+            if (source) {
+                (void)source->Shutdown();
+                source->Release();
+                source = nullptr;
+            }
+        }
+        ~OpenSession() { close(); }
+    };
+
+    bool try_open_device(OpenSession& ses) {
+        ses.close();
+
+        IMFAttributes* attr = nullptr;
+        if (FAILED(::MFCreateAttributes(&attr, 1)) || !attr) return false;
+        attr->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+
+        IMFActivate** devices = nullptr;
+        UINT32 count          = 0;
+        const HRESULT hr_enum = ::MFEnumDeviceSources(attr, &devices, &count);
+        attr->Release();
+        if (FAILED(hr_enum) || !devices || count == 0) {
+            if (devices) ::CoTaskMemFree(devices);
+            return false;
+        }
+
+        int picked = -1;
+        for (UINT32 i = 0; i < count; ++i) {
+            wchar_t* sym_w  = nullptr;
+            UINT32 sym_len  = 0;
+            wchar_t* name_w = nullptr;
+            UINT32 name_len = 0;
+            std::string sym, nm;
+            if (SUCCEEDED(devices[i]->GetAllocatedString(
+                    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &sym_w, &sym_len)) && sym_w) {
+                sym = wide_to_utf8(sym_w);
+                ::CoTaskMemFree(sym_w);
+            }
+            if (SUCCEEDED(devices[i]->GetAllocatedString(
+                    MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &name_w, &name_len)) && name_w) {
+                nm = wide_to_utf8(name_w);
+                ::CoTaskMemFree(name_w);
+            }
+            if (!device_id_.empty() && (sym == device_id_ || nm == device_id_)) {
+                picked = int(i);
+                std::lock_guard<std::mutex> lk(mu_);
+                friendly_name_ = nm;
+                break;
+            }
+        }
+
+        if (picked < 0) {
+            for (UINT32 i = 0; i < count; ++i) devices[i]->Release();
+            ::CoTaskMemFree(devices);
+            return false;
+        }
+
+        IMFMediaSource* source = nullptr;
+        const HRESULT hr_act = devices[picked]->ActivateObject(
+            __uuidof(IMFMediaSource), reinterpret_cast<void**>(&source));
+        for (UINT32 i = 0; i < count; ++i) devices[i]->Release();
+        ::CoTaskMemFree(devices);
+        if (FAILED(hr_act) || !source) return false;
+
+        ses.source = source;
+        (void)source->QueryInterface(__uuidof(IAMCameraControl), reinterpret_cast<void**>(&ses.cam_ctrl));
+
+        IMFAttributes* r_attr = nullptr;
+        ::MFCreateAttributes(&r_attr, 2);
+        if (r_attr) {
+            r_attr->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+            r_attr->SetUINT32(MF_READWRITE_DISABLE_CONVERTERS, FALSE);
+        }
+
+        const HRESULT hr_rd = ::MFCreateSourceReaderFromMediaSource(source, r_attr, &ses.reader);
+        if (r_attr) r_attr->Release();
+        if (FAILED(hr_rd) || !ses.reader) {
+            ses.close();
+            return false;
+        }
+
+        // Select closest native resolution, FPS, and lowest-latency pixel format
+        IMFMediaType* best_native = nullptr;
+        double best_score         = 1e18;
+        for (DWORD idx = 0;; ++idx) {
+            IMFMediaType* mt = nullptr;
+            if (FAILED(ses.reader->GetNativeMediaType(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), idx, &mt)) || !mt) {
+                break;
+            }
+            UINT32 w = 0, h = 0, fn = 30, fd = 1;
+            GUID sub{};
+            (void)mt->GetGUID(MF_MT_SUBTYPE, &sub);
+            if (SUCCEEDED(MFGetAttributeSize(mt, MF_MT_FRAME_SIZE, &w, &h)) && w >= 160 && h >= 90) {
+                (void)MFGetAttributeRatio(mt, MF_MT_FRAME_RATE, &fn, &fd);
+                const double fps = (fd > 0) ? (double(fn) / double(fd)) : 30.0;
+                const double dw  = double(int(w) - req_w_);
+                const double dh  = double(int(h) - req_h_);
+                const double df  = fps - double(req_fps_);
+                const double fmt_pen = double(subtype_latency_priority(sub)) * 80.0;
+                const double score   = (dw * dw + dh * dh) * 0.05 + (df * df) * 25.0 + fmt_pen;
+                if (score < best_score) {
+                    best_score = score;
+                    if (best_native) best_native->Release();
+                    best_native = mt;
+                    mt          = nullptr;
+                }
+            }
+            if (mt) mt->Release();
+        }
+        if (best_native) {
+            (void)ses.reader->SetCurrentMediaType(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, best_native);
+            best_native->Release();
+        }
+
+        // Request NV12 first (zero RGB conversion!), fallback to YUY2 -> RGB32
+        const struct { GUID guid; OutFmt fmt; } kTryOut[3] = {
+            {MFVideoFormat_NV12,  OutFmt::NV12},
+            {MFVideoFormat_YUY2,  OutFmt::YUY2},
+            {MFVideoFormat_RGB32, OutFmt::RGB32},
+        };
+        bool out_configured = false;
+        for (const auto& cand : kTryOut) {
+            IMFMediaType* out_mt = nullptr;
+            if (FAILED(::MFCreateMediaType(&out_mt)) || !out_mt) continue;
+            out_mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            out_mt->SetGUID(MF_MT_SUBTYPE, cand.guid);
+            const HRESULT hr_set = ses.reader->SetCurrentMediaType(
+                DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, out_mt);
+            out_mt->Release();
+            if (SUCCEEDED(hr_set)) {
+                ses.out_fmt    = cand.fmt;
+                out_configured = true;
+                break;
+            }
+        }
+        if (!out_configured) {
+            ses.close();
+            return false;
+        }
+
+        IMFMediaType* cur_mt = nullptr;
+        if (SUCCEEDED(ses.reader->GetCurrentMediaType(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &cur_mt)) && cur_mt) {
+            UINT32 cw = 0, ch = 0;
+            if (SUCCEEDED(MFGetAttributeSize(cur_mt, MF_MT_FRAME_SIZE, &cw, &ch))) {
+                ses.width  = int(cw);
+                ses.height = int(ch);
+            }
+            UINT32 st_u32 = 0;
+            if (SUCCEEDED(cur_mt->GetUINT32(MF_MT_DEFAULT_STRIDE, &st_u32))) {
+                ses.stride = static_cast<int>(static_cast<INT32>(st_u32));
+            }
+            cur_mt->Release();
+        }
+        if (ses.width <= 0 || ses.height <= 0) {
+            ses.close();
+            return false;
+        }
+        return true;
+    }
+
+    void flush_optical_controls(IAMCameraControl* ctrl) {
+        OpticalControlReq req{};
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!has_pending_opt_) return;
+            req              = pending_opt_;
+            has_pending_opt_ = false;
+        }
+        if (!ctrl) return;
+
+        auto set_prop_norm = [&](long prop, bool auto_flag, int permil_or_val, bool is_permil) {
+            long pmin = 0, pmax = 0, pstep = 1, pdef = 0, pflags = 0;
+            if (FAILED(ctrl->GetRange(prop, &pmin, &pmax, &pstep, &pdef, &pflags))) return;
+            if (auto_flag) {
+                (void)ctrl->Set(prop, pdef, CameraControl_Flags_Auto);
+                return;
+            }
+            long target = pdef;
+            if (is_permil && pmax > pmin) {
+                target = pmin + static_cast<long>((int64_t(pmax - pmin) * std::clamp(permil_or_val, 0, 1000)) / 1000);
+            } else {
+                target = std::clamp<long>(permil_or_val, pmin, pmax);
+            }
+            if (pstep > 1) {
+                target = pmin + ((target - pmin) / pstep) * pstep;
+            }
+            (void)ctrl->Set(prop, target, CameraControl_Flags_Manual);
+        };
+
+        if (req.reset_auto) {
+            set_prop_norm(CameraControl_Focus, true, 0, true);
+            set_prop_norm(CameraControl_Exposure, true, 0, false);
+            set_prop_norm(CameraControl_Zoom, false, 0, true);
+            return;
+        }
+        if (req.af_mode == 1) {
+            set_prop_norm(CameraControl_Focus, true, 0, true);
+        } else if (req.af_mode == 3) {
+            set_prop_norm(CameraControl_Focus, false, req.focus_permil, true);
+        }
+        if (req.ae_lock == 0) {
+            set_prop_norm(CameraControl_Exposure, true, 0, false);
+        } else if (req.ev_x10 >= -30 && req.ev_x10 <= 30) {
+            set_prop_norm(CameraControl_Exposure, false, req.ev_x10 / 10, false);
+        }
+        if (req.zoom_x100 >= 100) {
+            const int zoom_permil = std::clamp(((req.zoom_x100 - 100) * 1000) / 700, 0, 1000);
+            set_prop_norm(CameraControl_Zoom, false, zoom_permil, true);
+        }
+    }
+
+    void capture_loop() {
+        ComMfInitScope mf_scope;
+        OpenSession ses;
+        yuv::PlanarI420Frame frame;
+        yuv::PlanarI420Frame slate;
+
+        while (running_.load(std::memory_order_acquire)) {
+            if (!ses.reader) {
+                if (!try_open_device(ses)) {
+                    reconnecting_.store(true, std::memory_order_release);
+                    yuv::render_no_signal_i420(req_w_, req_h_, slot_index_, "RECONNECTING", slate);
+                    const uint64_t ts_ns = static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count());
+                    if (cb_) cb_(slate, ts_ns, "NO_SIG", true);
+                    for (int i = 0; i < 10 && running_.load(std::memory_order_acquire); ++i) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    }
+                    continue;
+                }
+                reconnecting_.store(false, std::memory_order_release);
+            }
+
+            flush_optical_controls(ses.cam_ctrl);
+
+            DWORD stream_idx = 0;
+            DWORD flags      = 0;
+            LONGLONG mf_ts   = 0;
+            IMFSample* sample = nullptr;
+            const HRESULT hr = ses.reader->ReadSample(
+                DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, &stream_idx, &flags, &mf_ts, &sample);
+
+            if (FAILED(hr) || (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM)) != 0) {
+                if (sample) sample->Release();
+                ses.close();
+                reconnecting_.store(true, std::memory_order_release);
+                continue;
+            }
+            if (!sample) continue;
+
+            IMFMediaBuffer* buf = nullptr;
+            if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
+                IMF2DBuffer* buf2d = nullptr;
+                BYTE* scan0        = nullptr;
+                LONG pitch2d       = 0;
+                BYTE* flat_ptr     = nullptr;
+                DWORD cur_len      = 0;
+                bool locked_2d     = false;
+                bool locked_flat   = false;
+
+                if (SUCCEEDED(buf->QueryInterface(__uuidof(IMF2DBuffer), reinterpret_cast<void**>(&buf2d))) && buf2d) {
+                    if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch2d)) && scan0) {
+                        locked_2d = true;
+                    }
+                }
+                if (!locked_2d) {
+                    DWORD max_len = 0;
+                    if (SUCCEEDED(buf->Lock(&flat_ptr, &max_len, &cur_len)) && flat_ptr) {
+                        locked_flat = true;
+                    }
+                }
+
+                const uint8_t* ptr = locked_2d ? scan0 : flat_ptr;
+                if (ptr) {
+                    const char* fmt_lbl = "NV12";
+                    bool ok_conv = false;
+                    if (ses.out_fmt == OutFmt::NV12) {
+                        fmt_lbl = "NV12";
+                        const int stride = locked_2d ? std::abs(int(pitch2d))
+                                                     : (ses.stride > 0 ? ses.stride : ses.width);
+                        const size_t min_bytes = size_t(stride) * size_t(ses.height) * 3u / 2u;
+                        if (locked_2d || cur_len >= min_bytes) {
+                            const uint8_t* uv = ptr + size_t(stride) * size_t(ses.height);
+                            yuv::nv12_to_i420(ptr, stride, uv, stride, ses.width, ses.height, frame);
+                            ok_conv = true;
+                        }
+                    } else if (ses.out_fmt == OutFmt::YUY2) {
+                        fmt_lbl = "YUY2";
+                        const int stride = locked_2d ? std::abs(int(pitch2d))
+                                                     : (ses.stride > 0 ? ses.stride : ses.width * 2);
+                        if (locked_2d || cur_len >= size_t(stride) * size_t(ses.height)) {
+                            yuv::yuy2_to_i420(ptr, stride, ses.width, ses.height, frame);
+                            ok_conv = true;
+                        }
+                    } else {
+                        fmt_lbl = "RGB32";
+                        const int raw_pitch = locked_2d ? int(pitch2d)
+                                                        : (ses.stride != 0 ? ses.stride : ses.width * 4);
+                        const bool bottom_up = (raw_pitch < 0);
+                        const int abs_stride = std::abs(raw_pitch);
+                        const uint8_t* top_or_base =
+                            (locked_2d && raw_pitch < 0)
+                                ? (ptr - size_t(ses.height - 1) * size_t(abs_stride))
+                                : ptr;
+                        if (locked_2d || cur_len >= size_t(abs_stride) * size_t(ses.height)) {
+                            yuv::bgra_to_i420(top_or_base, abs_stride, !locked_2d && bottom_up,
+                                              ses.width, ses.height, frame);
+                            ok_conv = true;
+                        }
+                    }
+
+                    if (ok_conv && cb_) {
+                        const uint64_t ts_ns = static_cast<uint64_t>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count());
+                        cb_(frame, ts_ns, fmt_lbl, false);
+                    }
+                }
+
+                if (locked_2d && buf2d) buf2d->Unlock2D();
+                if (locked_flat) buf->Unlock();
+                if (buf2d) buf2d->Release();
+                buf->Release();
+            }
+            sample->Release();
+        }
+
+        ses.close();
+    }
+
+    std::string          device_id_;
+    int                  slot_index_ = 0;
+    int                  req_w_      = 1920;
+    int                  req_h_      = 1080;
+    int                  req_fps_    = 60;
+    std::atomic<bool>    running_{false};
+    std::atomic<bool>    reconnecting_{false};
+    CapturedI420Callback cb_;
+    std::thread          worker_;
+
+    mutable std::mutex   mu_;
+    std::string          friendly_name_;
+    OpticalControlReq    pending_opt_{};
+    bool                 has_pending_opt_ = false;
+};
+
+}  // namespace
+
+std::vector<LvsPhysicalCameraInfo> enumerate_os_physical_cameras(bool include_virtual) {
+    std::vector<LvsPhysicalCameraInfo> out;
+    ComMfInitScope mf_scope;
+    if (!mf_scope.mf_ok) return out;
+
+    IMFAttributes* attr = nullptr;
+    if (FAILED(::MFCreateAttributes(&attr, 1)) || !attr) return out;
+    attr->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+
+    IMFActivate** devices = nullptr;
+    UINT32 count          = 0;
+    if (SUCCEEDED(::MFEnumDeviceSources(attr, &devices, &count)) && devices) {
+        for (UINT32 i = 0; i < count; ++i) {
+            wchar_t* name_w = nullptr;
+            UINT32 name_len = 0;
+            wchar_t* sym_w  = nullptr;
+            UINT32 sym_len  = 0;
+            std::string nm, sym;
+
+            if (SUCCEEDED(devices[i]->GetAllocatedString(
+                    MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &name_w, &name_len)) && name_w) {
+                nm = wide_to_utf8(name_w);
+                ::CoTaskMemFree(name_w);
+            }
+            if (SUCCEEDED(devices[i]->GetAllocatedString(
+                    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &sym_w, &sym_len)) && sym_w) {
+                sym = wide_to_utf8(sym_w);
+                ::CoTaskMemFree(sym_w);
+            }
+            if (nm.empty()) nm = "Camera #" + std::to_string(i + 1);
+            if (sym.empty()) sym = nm;
+
+            const bool is_own_vcam = is_lanvid_own_virtual_camera(nm, sym);
+            const bool is_vcam     = is_probable_virtual_camera(nm, sym);
+            if (is_own_vcam || (!include_virtual && is_vcam)) {
+                devices[i]->Release();
+                continue;
+            }
+
+            LvsPhysicalCameraInfo info{};
+            copy_cstr(info.device_id, sizeof(info.device_id), sym.c_str());
+            copy_cstr(info.friendly_name, sizeof(info.friendly_name), nm.c_str());
+            info.is_virtual   = is_vcam ? 1u : 0u;
+            info.is_synthetic = 0u;
+
+            // Lightly probe native media modes if the device is not currently locked exclusively
+            IMFMediaSource* src = nullptr;
+            if (SUCCEEDED(devices[i]->ActivateObject(__uuidof(IMFMediaSource),
+                                                     reinterpret_cast<void**>(&src))) && src) {
+                IAMCameraControl* cc = nullptr;
+                if (SUCCEEDED(src->QueryInterface(__uuidof(IAMCameraControl),
+                                                  reinterpret_cast<void**>(&cc))) && cc) {
+                    info.supports_optics = 1u;
+                    cc->Release();
+                }
+
+                IMFSourceReader* rdr = nullptr;
+                if (SUCCEEDED(::MFCreateSourceReaderFromMediaSource(src, nullptr, &rdr)) && rdr) {
+                    for (DWORD midx = 0; info.mode_count < LVS_MAX_CAMERA_MODES; ++midx) {
+                        IMFMediaType* mt = nullptr;
+                        if (FAILED(rdr->GetNativeMediaType(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
+                                                           midx, &mt)) || !mt) {
+                            break;
+                        }
+                        UINT32 w = 0, h = 0, fn = 30, fd = 1;
+                        GUID sub{};
+                        (void)mt->GetGUID(MF_MT_SUBTYPE, &sub);
+                        if (SUCCEEDED(MFGetAttributeSize(mt, MF_MT_FRAME_SIZE, &w, &h)) && w >= 160 && h >= 90) {
+                            (void)MFGetAttributeRatio(mt, MF_MT_FRAME_RATE, &fn, &fd);
+                            const int fps = (fd > 0) ? std::max(1, int(std::lround(double(fn) / double(fd)))) : 30;
+                            const char* fmt_s = subtype_to_short_name(sub);
+                            bool dup = false;
+                            for (uint8_t k = 0; k < info.mode_count; ++k) {
+                                if (info.modes[k].width == int32_t(w) &&
+                                    info.modes[k].height == int32_t(h) &&
+                                    info.modes[k].fps == fps) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (!dup) {
+                                auto& m  = info.modes[info.mode_count++];
+                                m.width  = int32_t(w);
+                                m.height = int32_t(h);
+                                m.fps    = fps;
+                                copy_cstr(m.pixel_format, sizeof(m.pixel_format), fmt_s);
+                            }
+                        }
+                        mt->Release();
+                    }
+                    rdr->Release();
+                }
+                (void)src->Shutdown();
+                src->Release();
+            }
+
+            if (info.mode_count == 0) {
+                info.mode_count = 3;
+                info.modes[0]   = {1920, 1080, 60, "NV12"};
+                info.modes[1]   = {1920, 1080, 30, "NV12"};
+                info.modes[2]   = {1280,  720, 60, "NV12"};
+            }
+
+            out.push_back(info);
+            devices[i]->Release();
+        }
+        ::CoTaskMemFree(devices);
+    }
+    attr->Release();
+    return out;
+}
+
+std::unique_ptr<IPhysicalCameraBackend> create_os_camera_backend(const std::string& device_id,
+                                                                 int slot_index) {
+    return std::make_unique<Win32MfCameraBackend>(device_id, slot_index);
+}
+
+}  // namespace lvs
+
+#endif  // _WIN32

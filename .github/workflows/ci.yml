@@ -1,0 +1,124 @@
+name: LanVid Sender CI (9-Camera Capture + ULLC-HE / LVSP Transmitter)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS (Intel x86_64)
+            os: macos-26-intel
+          - name: Windows (x64)
+            os: windows-2022
+          - name: Linux (Ubuntu 24.04 x86_64)
+            os: ubuntu-24.04
+
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout LanVid Sender
+        uses: actions/checkout@v4
+
+      - name: Checkout LanVid SDK
+        uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/lanvid
+          path: _deps/lanvid
+
+      - name: Checkout ULLC-HE v12.2 Codec
+        uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/ullc-codec
+          path: _deps/ullc-codec
+
+      - name: Checkout Vulkan Headers (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/checkout@v4
+        with:
+          repository: KhronosGroup/Vulkan-Headers
+          path: _deps/vulkan-headers
+
+      - name: Setup MSVC (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config \
+            libvulkan-dev libavcodec-dev libavutil-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
+            libxfixes-dev libxss-dev libwayland-dev libxkbcommon-dev \
+            libgl1-mesa-dev libdrm-dev libgbm-dev libasound2-dev libpulse-dev \
+            libdbus-1-dev libudev-dev
+          sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216
+
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: |
+          if ! command -v ninja >/dev/null 2>&1; then
+            curl -fsSL https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-mac.zip -o "$RUNNER_TEMP/ninja-mac.zip"
+            sudo unzip -o -q "$RUNNER_TEMP/ninja-mac.zip" -d /usr/local/bin
+            sudo chmod +x /usr/local/bin/ninja
+          fi
+          sudo sysctl -w kern.ipc.maxsockbuf=16777216 || true
+          sudo sysctl -w net.inet.udp.recvspace=4194304 || true
+
+      - name: Privacy & §0 Audit
+        shell: bash
+        run: bash scripts/privacy_audit.sh
+
+      - name: Build & Install LanVidSDK
+        shell: bash
+        run: |
+          cmake -S _deps/lanvid -B _deps/lanvid/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLANVID_SDK_COMPONENTS=VIDEO \
+            -DLANVID_SDK_CORE_ONLY=ON \
+            -DLANVID_BUILD_TESTS=OFF \
+            -DCMAKE_INSTALL_PREFIX="$PWD/_deps/lanvid-sdk"
+          cmake --build _deps/lanvid/build --parallel
+          cmake --install _deps/lanvid/build
+
+      - name: Configure & Build LanVid Sender (Core + CLI + Native 3x3 UI)
+        shell: bash
+        run: |
+          EXTRA_VK=""
+          if [ -d "$PWD/_deps/vulkan-headers/include" ]; then
+            EXTRA_VK="-DULLC_VULKAN_INCLUDE_DIR=$PWD/_deps/vulkan-headers/include"
+          fi
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLVS_BUILD_UI=ON \
+            -DLANVID_SDK_DIR="$PWD/_deps/lanvid-sdk" \
+            -DULLC_CODEC_DIR="$PWD/_deps/ullc-codec" \
+            $EXTRA_VK
+          cmake --build build --parallel
+
+      - name: Run 9-Camera Unit & End-to-End LanVid Integration Tests
+        shell: bash
+        run: ctest --test-dir build --output-on-failure -V
+
+      - name: Run ASan/UBSan Backend Tests (macOS & Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DLVS_BUILD_UI=OFF \
+            -DLVS_ENABLE_ASAN=ON \
+            -DLANVID_SDK_DIR="$PWD/_deps/lanvid-sdk" \
+            -DULLC_CODEC_DIR="$PWD/_deps/ullc-codec"
+          cmake --build build-asan --parallel
+          ctest --test-dir build-asan --output-on-failure
