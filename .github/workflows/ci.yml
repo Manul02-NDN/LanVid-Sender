@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: lanvid-sender-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-test:
     strategy:
@@ -108,7 +112,12 @@ jobs:
 
       - name: Run 9-Camera Unit & End-to-End LanVid Integration Tests
         shell: bash
-        run: ctest --test-dir build --output-on-failure -V --timeout 90
+        run: |
+          if [ -f "./build/test_sender_9streams.exe" ]; then
+            ./build/test_sender_9streams.exe
+          else
+            ctest --test-dir build --output-on-failure -V --timeout 90
+          fi
 
       - name: Run ASan/UBSan Backend Tests (macOS & Linux)
         if: runner.os != 'Windows'

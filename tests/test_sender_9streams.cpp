@@ -81,6 +81,7 @@ bool test_abi_and_loopback_guard() {
     TEST_CHECK(lvs::is_lanvid_own_virtual_camera("USB3 HDMI Capture Card", "usb#vid_534d") == false,
                "Physical HDMI capture card must not be flagged as virtual");
 
+    std::printf("  -> [1a] enumerating cameras...\n");
     const auto cams_filtered = lvs::SenderEngine::enumerate_cameras(false);
     TEST_CHECK(!cams_filtered.empty(), "Filtered enumeration must always include SMPTE test source");
 
@@ -95,9 +96,11 @@ bool test_abi_and_loopback_guard() {
     }
     TEST_CHECK(found_smpte, "synthetic:smpte_bars must be present");
 
+    std::printf("  -> [1b] enumerating audio inputs...\n");
     const auto auds = lvs::SenderEngine::enumerate_audio_inputs();
     TEST_CHECK(auds.size() >= 2u, "Audio enumeration must at least return none + auto/tone entries");
 
+    std::printf("  -> [1c] enumerating GPUs...\n");
     const auto gpus = lvs::SenderEngine::enumerate_gpus();
     TEST_CHECK(!gpus.empty(), "GPU enumeration must return at least 1 adapter or CPU fallback entry");
     std::printf("  -> Cameras=%zu, AudioInputs=%zu, GPUs=%zu (GPU0='%s')\n",
