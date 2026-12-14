@@ -77,21 +77,25 @@ int lvs_enumerate_audio_inputs(LvsAudioInputInfo* out_inputs, int max_inputs) {
 int lvs_enumerate_gpus(LvsGpuDeviceInfo* out_gpus, int max_gpus) {
 #if defined(LVS_HAS_ULLC_TX)
     const uint32_t cnt = ullc::UllcDesktopLiveTransmitter::vulkan_device_count();
-    if (!out_gpus || max_gpus <= 0) return static_cast<int>(cnt);
-    const int n = std::min<int>(static_cast<int>(cnt), max_gpus);
-    for (int i = 0; i < n; ++i) {
-        std::memset(&out_gpus[i], 0, sizeof(out_gpus[i]));
-        out_gpus[i].index                = i;
-        out_gpus[i].supports_vulkan_ullc = 1u;
-        const std::string nm = ullc::UllcDesktopLiveTransmitter::vulkan_device_name(uint32_t(i));
-        std::snprintf(out_gpus[i].name, sizeof(out_gpus[i].name), "%s", nm.c_str());
+    if (cnt > 0u) {
+        if (!out_gpus || max_gpus <= 0) return static_cast<int>(cnt);
+        const int n = std::min<int>(static_cast<int>(cnt), max_gpus);
+        for (int i = 0; i < n; ++i) {
+            std::memset(&out_gpus[i], 0, sizeof(out_gpus[i]));
+            out_gpus[i].index                = i;
+            out_gpus[i].supports_vulkan_ullc = 1u;
+            const std::string nm = ullc::UllcDesktopLiveTransmitter::vulkan_device_name(uint32_t(i));
+            std::snprintf(out_gpus[i].name, sizeof(out_gpus[i].name), "%s", nm.c_str());
+        }
+        return n;
     }
-    return n;
-#else
-    (void)out_gpus;
-    (void)max_gpus;
-    return 0;
 #endif
+    if (!out_gpus || max_gpus <= 0) return 1;
+    std::memset(&out_gpus[0], 0, sizeof(out_gpus[0]));
+    out_gpus[0].index                = 0;
+    out_gpus[0].supports_vulkan_ullc = 0u;
+    std::snprintf(out_gpus[0].name, sizeof(out_gpus[0].name), "%s", "CPU Software (ULLC v12.2 / OS HW Codec)");
+    return 1;
 }
 
 LvsSenderHandle* lvs_create(void) {

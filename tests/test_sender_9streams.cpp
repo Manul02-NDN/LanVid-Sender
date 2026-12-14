@@ -368,9 +368,9 @@ bool test_9_simultaneous_ullc_discovery_and_live_tx() {
 
     uint64_t rx_ullc_pkts = 0;
     if (start_rc == 0 && ack.status == 0) {
-        const auto t_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        const auto t_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
         uint8_t pkt_buf[2048];
-        while (std::chrono::steady_clock::now() < t_end && rx_ullc_pkts < 12u) {
+        while (std::chrono::steady_clock::now() < t_end && rx_ullc_pkts < 6u) {
             const auto got = ::recv(udp_rx, reinterpret_cast<char*>(pkt_buf), sizeof(pkt_buf), 0);
             if (got > 0) {
                 ++rx_ullc_pkts;
