@@ -4,8 +4,10 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 #if defined(_WIN32)
@@ -173,6 +175,7 @@ public:
 
     void stop() override {
         running_.store(false, std::memory_order_release);
+        stop_cv_.notify_all();
         if (worker_.joinable()) worker_.join();
         peak_db_.store(-120.0f, std::memory_order_relaxed);
         rms_db_.store(-120.0f, std::memory_order_relaxed);
@@ -187,113 +190,190 @@ public:
     float rms_dbfs() const noexcept override { return rms_db_.load(std::memory_order_relaxed); }
 
 private:
+    void wait_before_retry(int ms) {
+        std::unique_lock<std::mutex> lk(stop_mu_);
+        stop_cv_.wait_for(lk, std::chrono::milliseconds(ms), [&]() {
+            return !running_.load(std::memory_order_acquire);
+        });
+    }
+
     void loop() {
         const HRESULT hr_co = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         const bool need_uninit = (hr_co == S_OK || hr_co == S_FALSE);
 
-        IMMDeviceEnumerator* enumerator = nullptr;
-        if (FAILED(::CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                      __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator))) ||
-            !enumerator) {
-            if (need_uninit) ::CoUninitialize();
-            return;
-        }
-
-        IMMDevice* dev = nullptr;
-        if (device_id_.empty() || device_id_ == "default") {
-            (void)enumerator->GetDefaultAudioEndpoint(eCapture, eConsole, &dev);
-        } else {
-            const std::wstring wid = utf8_to_wide(device_id_);
-            if (FAILED(enumerator->GetDevice(wid.c_str(), &dev)) || !dev) {
-                (void)enumerator->GetDefaultAudioEndpoint(eCapture, eConsole, &dev);
+        while (running_.load(std::memory_order_acquire)) {
+            IMMDeviceEnumerator* enumerator = nullptr;
+            if (FAILED(::CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                          __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator))) ||
+                !enumerator) {
+                wait_before_retry(500);
+                continue;
             }
-        }
-        enumerator->Release();
-        if (!dev) {
-            if (need_uninit) ::CoUninitialize();
-            return;
-        }
 
-        IAudioClient* client = nullptr;
-        if (FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
-                                 reinterpret_cast<void**>(&client))) || !client) {
+            IMMDevice* dev = nullptr;
+            if (device_id_.empty() || device_id_ == "default") {
+                (void)enumerator->GetDefaultAudioEndpoint(eCapture, eConsole, &dev);
+            } else {
+                const std::wstring wid = utf8_to_wide(device_id_);
+                if (FAILED(enumerator->GetDevice(wid.c_str(), &dev)) || !dev) {
+                    // Explicit device temporarily offline (e.g. HDMI capture card unplugged): retry cleanly
+                    enumerator->Release();
+                    peak_db_.store(-120.0f, std::memory_order_relaxed);
+                    rms_db_.store(-120.0f, std::memory_order_relaxed);
+                    wait_before_retry(500);
+                    continue;
+                }
+            }
+            enumerator->Release();
+            if (!dev) {
+                wait_before_retry(500);
+                continue;
+            }
+
+            IAudioClient* client = nullptr;
+            if (FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                     reinterpret_cast<void**>(&client))) || !client) {
+                dev->Release();
+                wait_before_retry(500);
+                continue;
+            }
             dev->Release();
-            if (need_uninit) ::CoUninitialize();
-            return;
-        }
-        dev->Release();
 
-        // Request 48000 Hz 2ch PCM16 using WASAPI autoconvert (`AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM`)
-        WAVEFORMATEX wfx{};
-        wfx.wFormatTag      = WAVE_FORMAT_PCM;
-        wfx.nChannels       = 2;
-        wfx.nSamplesPerSec  = 48000;
-        wfx.wBitsPerSample  = 16;
-        wfx.nBlockAlign     = 4;
-        wfx.nAvgBytesPerSec = 48000 * 4;
+            // Request 48000 Hz 2ch PCM16 using WASAPI autoconvert (`AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM`),
+            // with automatic fallback to polling mode for virtual WDM audio drivers that reject EVENTCALLBACK.
+            WAVEFORMATEX wfx{};
+            wfx.wFormatTag      = WAVE_FORMAT_PCM;
+            wfx.nChannels       = 2;
+            wfx.nSamplesPerSec  = 48000;
+            wfx.wBitsPerSample  = 16;
+            wfx.nBlockAlign     = 4;
+            wfx.nAvgBytesPerSec = 48000 * 4;
 
-        HANDLE h_evt = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        const DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
-                            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
-                            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        if (FAILED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200'000, 0, &wfx, nullptr))) {
-            if (h_evt) ::CloseHandle(h_evt);
-            client->Release();
-            if (need_uninit) ::CoUninitialize();
-            return;
-        }
-        if (h_evt) (void)client->SetEventHandle(h_evt);
-
-        IAudioCaptureClient* cap = nullptr;
-        if (FAILED(client->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(&cap))) || !cap) {
-            if (h_evt) ::CloseHandle(h_evt);
-            client->Release();
-            if (need_uninit) ::CoUninitialize();
-            return;
-        }
-
-        std::vector<int16_t> accum;
-        accum.reserve(2048);
-        if (SUCCEEDED(client->Start())) {
-            while (running_.load(std::memory_order_acquire)) {
-                if (h_evt) (void)::WaitForSingleObject(h_evt, 25);
-                else ::Sleep(5);
-
-                UINT32 pkt_frames = 0;
-                while (SUCCEEDED(cap->GetNextPacketSize(&pkt_frames)) && pkt_frames > 0) {
-                    BYTE* data     = nullptr;
-                    UINT32 nframes = 0;
-                    DWORD bflags   = 0;
-                    if (FAILED(cap->GetBuffer(&data, &nframes, &bflags, nullptr, nullptr))) break;
-
-                    const size_t old_sz = accum.size();
-                    accum.resize(old_sz + size_t(nframes) * 2u);
-                    if ((bflags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data) {
-                        std::memset(accum.data() + old_sz, 0, size_t(nframes) * 4u);
-                    } else {
-                        std::memcpy(accum.data() + old_sz, data, size_t(nframes) * 4u);
-                    }
-                    (void)cap->ReleaseBuffer(nframes);
-
-                    while (accum.size() >= 480u * 2u) {
-                        const float g_db  = gain_db_.load(std::memory_order_relaxed);
-                        const bool  muted = muted_.load(std::memory_order_relaxed);
-                        const float lin   = std::pow(10.0f, g_db / 20.0f);
-                        measure_and_scale_pcm16(accum.data(), 480, lin, muted, peak_db_, rms_db_);
-                        const uint32_t ts_us = static_cast<uint32_t>(
-                            std::chrono::duration_cast<std::chrono::microseconds>(
-                                std::chrono::steady_clock::now().time_since_epoch()).count() & 0xFFFFFFFFull);
-                        if (cb_) cb_(accum.data(), 480, ts_us);
-                        accum.erase(accum.begin(), accum.begin() + 480 * 2);
+            HANDLE h_evt = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            bool use_event = (h_evt != nullptr);
+            const DWORD base_flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            HRESULT hr_init = E_FAIL;
+            if (use_event) {
+                hr_init = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                                             base_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                             200'000, 0, &wfx, nullptr);
+                if (SUCCEEDED(hr_init)) {
+                    if (FAILED(client->SetEventHandle(h_evt))) {
+                        hr_init = E_FAIL;
                     }
                 }
             }
-            (void)client->Stop();
+            if (FAILED(hr_init)) {
+                // Re-activate client cleanly for polling-mode fallback (`Initialize` can only be called once per instance)
+                client->Release();
+                client = nullptr;
+                use_event = false;
+
+                IMMDeviceEnumerator* en2 = nullptr;
+                IMMDevice* dev2 = nullptr;
+                if (SUCCEEDED(::CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                                 __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en2))) && en2) {
+                    if (device_id_.empty() || device_id_ == "default") {
+                        (void)en2->GetDefaultAudioEndpoint(eCapture, eConsole, &dev2);
+                    } else {
+                        const std::wstring wid = utf8_to_wide(device_id_);
+                        (void)en2->GetDevice(wid.c_str(), &dev2);
+                    }
+                    en2->Release();
+                }
+                if (dev2) {
+                    (void)dev2->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client));
+                    dev2->Release();
+                }
+                if (client) {
+                    hr_init = client->Initialize(AUDCLNT_SHAREMODE_SHARED, base_flags, 250'000, 0, &wfx, nullptr);
+                }
+            }
+
+            if (FAILED(hr_init) || !client) {
+                if (h_evt) ::CloseHandle(h_evt);
+                if (client) client->Release();
+                wait_before_retry(500);
+                continue;
+            }
+
+            IAudioCaptureClient* cap = nullptr;
+            if (FAILED(client->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(&cap))) || !cap) {
+                if (h_evt) ::CloseHandle(h_evt);
+                client->Release();
+                wait_before_retry(500);
+                continue;
+            }
+
+            std::vector<int16_t> accum;
+            accum.reserve(2048);
+            bool invalidated = false;
+            const bool started = SUCCEEDED(client->Start());
+            if (started) {
+                while (running_.load(std::memory_order_acquire) && !invalidated) {
+                    if (use_event && h_evt) {
+                        (void)::WaitForSingleObject(h_evt, 15);
+                    } else {
+                        wait_before_retry(5);
+                    }
+                    if (!running_.load(std::memory_order_acquire)) break;
+
+                    UINT32 pkt_frames = 0;
+                    while (running_.load(std::memory_order_acquire)) {
+                        const HRESULT hr_pkt = cap->GetNextPacketSize(&pkt_frames);
+                        if (FAILED(hr_pkt)) {
+                            invalidated = true;
+                            break;
+                        }
+                        if (pkt_frames == 0) break;
+
+                        BYTE* data     = nullptr;
+                        UINT32 nframes = 0;
+                        DWORD bflags   = 0;
+                        const HRESULT hr_buf = cap->GetBuffer(&data, &nframes, &bflags, nullptr, nullptr);
+                        if (FAILED(hr_buf)) {
+                            invalidated = (hr_buf == AUDCLNT_E_DEVICE_INVALIDATED ||
+                                           hr_buf == AUDCLNT_E_SERVICE_NOT_RUNNING);
+                            break;
+                        }
+
+                        if (nframes > 0 && nframes <= 48000u) {
+                            const size_t old_sz = accum.size();
+                            accum.resize(old_sz + size_t(nframes) * 2u);
+                            if ((bflags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data) {
+                                std::memset(accum.data() + old_sz, 0, size_t(nframes) * 4u);
+                            } else {
+                                std::memcpy(accum.data() + old_sz, data, size_t(nframes) * 4u);
+                            }
+                        }
+                        (void)cap->ReleaseBuffer(nframes);
+
+                        while (accum.size() >= 480u * 2u) {
+                            const float g_db  = gain_db_.load(std::memory_order_relaxed);
+                            const bool  muted = muted_.load(std::memory_order_relaxed);
+                            const float lin   = std::pow(10.0f, g_db / 20.0f);
+                            measure_and_scale_pcm16(accum.data(), 480, lin, muted, peak_db_, rms_db_);
+                            const uint32_t ts_us = static_cast<uint32_t>(
+                                std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch()).count() & 0xFFFFFFFFull);
+                            if (cb_) cb_(accum.data(), 480, ts_us);
+                            accum.erase(accum.begin(), accum.begin() + 480 * 2);
+                        }
+                    }
+                }
+                (void)client->Stop();
+            }
+
+            cap->Release();
+            if (h_evt) ::CloseHandle(h_evt);
+            client->Release();
+            if ((invalidated || !started) && running_.load(std::memory_order_acquire)) {
+                peak_db_.store(-120.0f, std::memory_order_relaxed);
+                rms_db_.store(-120.0f, std::memory_order_relaxed);
+                wait_before_retry(400);
+            }
         }
 
-        cap->Release();
-        if (h_evt) ::CloseHandle(h_evt);
-        client->Release();
         if (need_uninit) ::CoUninitialize();
     }
 
@@ -305,6 +385,8 @@ private:
     std::atomic<float>       rms_db_{-120.0f};
     AudioStereoPcm16Callback cb_;
     std::thread              worker_;
+    std::mutex               stop_mu_;
+    std::condition_variable  stop_cv_;
 };
 
 #endif  // _WIN32

@@ -3,6 +3,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -31,27 +32,93 @@ public:
 
     void set_network_interfaces(const std::string& primary_nic,
                                 const std::string& secondary_nic,
-                                bool enable_preview);
+                                bool enable_preview,
+                                bool allow_virtual_cameras);
 
+    // Non-blocking: records the desired state and wakes the slot worker thread, which diffs it
+    // against the applied state and restarts only what actually changed (camera / audio / TX).
     int apply_config(const LvsSlotConfig& cfg, bool engine_running);
     LvsSlotConfig current_config() const;
 
+    // Non-blocking (handled by the slot worker thread).
     int set_transmitting(bool transmitting);
     int force_keyframe();
+
+    // Blocking teardown (engine stop / destruction).
+    void request_stop_all();
     void stop_all();
 
+    // Waits until the worker applied every request issued so far (timeout_ms < 0 = forever).
+    bool wait_idle(int timeout_ms);
+
+    // Lock-free with respect to the lifecycle: never waits for camera / encoder start or stop.
     LvsSlotStatus status_snapshot() const;
     bool acquire_preview(uint64_t after_seq, LvsPreviewFrameView& out_view);
 
-    // Periodic ~2 Hz maintenance (broadcasts ULLC EpochInfo telemetry, polls LVSP Tally)
+    // Periodic maintenance (polls tally, refreshes cached TX stats, broadcasts ULLC EpochInfo)
     void tick_maintenance(uint64_t now_ms);
 
+    static LvsSlotConfig normalize_config(int slot_index, const LvsSlotConfig& in);
+
 private:
-    void rebuild_pipeline_locked(bool start_capture, bool start_tx);
-    void stop_capture_locked();
+    struct TxStatsCache {
+        bool        active_wire_tx  = false;
+        uint8_t     gpu_active      = 0;
+        uint8_t     tally_state     = 0;
+        int32_t     encode_width    = 0;
+        int32_t     encode_height   = 0;
+        float       encode_fps      = 0.0f;
+        float       bitrate_mbps    = 0.0f;
+        float       encode_ms       = 0.0f;
+        float       rtt_ms          = 0.0f;
+        uint64_t    frames_encoded  = 0;
+        uint64_t    packets_sent    = 0;
+        uint64_t    fec_repairs     = 0;
+        std::string encoder_label;
+    };
+
+    struct PublishedState {
+        uint8_t     enabled            = 0;
+        uint8_t     transmitting       = 0;
+        uint8_t     protocol_mode      = 0;
+        bool        source_unavailable = false;
+        uint16_t    stream_id          = 0;
+        uint16_t    bound_lvsp_port    = 0;
+        int32_t     encode_width       = 0;
+        int32_t     encode_height      = 0;
+        std::string camera_uuid;
+        std::string camera_name;
+        std::shared_ptr<IPhysicalCameraBackend> cam;
+        std::shared_ptr<IAudioInputBackend>     audio;
+        TxStatsCache tx;
+        uint64_t     tx_gen = 0;  // generation of the TX handles `tx` describes
+    };
+
+    // Snapshot of the applied config for threads that must never take `lifecycle_mu_`
+    // (LVSP control-server callbacks, frame callbacks).
+    struct LiveConfig {
+        LvsSlotConfig cfg{};
+        std::string   camera_uuid;
+        uint16_t      stream_id = 1u;
+        std::string   primary_nic;
+        std::string   secondary_nic;
+    };
+
+    void worker_loop();
+    void reconcile_locked(const LvsSlotConfig& next, bool engine_active, int tx_req);
+    void publish_locked();
+    void start_camera_locked();
+    void stop_camera_locked();
+    void start_audio_locked();
+    void stop_audio_locked();
+    void start_tx_locked();
     void stop_tx_locked();
     void start_lvsp_push_tx_locked();
     void start_ullc_standby_server_locked();
+    void apply_live_bitrate_locked(const LvsSlotConfig& old_cfg);
+    LiveConfig live_config() const;
+    void publish_tx_cache(uint64_t gen, TxStatsCache tc);
+    bool is_source_unavailable(const char* video_device_id) const;
 
     void on_captured_video_frame(const yuv::PlanarI420Frame& raw_frame,
                                  uint64_t ts_ns,
@@ -75,23 +142,48 @@ private:
 
     const int slot_index_ = 0;
 
-    mutable std::mutex lifecycle_mu_;
-    mutable std::mutex tx_data_mu_;
+    // Lock order: req_mu_ is never held together with lifecycle_mu_.
+    // lifecycle_mu_ -> tx_data_mu_ -> {status_mu_, live_mu_, meta_mu_} (leaf locks).
+    mutable std::mutex lifecycle_mu_;  // only the slot worker (and teardown) holds it
+    mutable std::mutex tx_data_mu_;    // short: swaps / pushes into TX handles
+    mutable std::mutex status_mu_;     // leaf: PublishedState
+    mutable std::mutex live_mu_;       // leaf: LiveConfig
+    std::mutex         frame_mu_;      // guards scaled_work_
 
+    // Desired state (written by API callers, consumed by the worker)
+    mutable std::mutex      req_mu_;
+    std::condition_variable req_cv_;
+    std::condition_variable idle_cv_;
+    LvsSlotConfig           desired_cfg_{};
+    bool                    desired_engine_active_ = false;
+    int                     pending_tx_req_        = -1;  // -1 none, 0 stop, 1 start
+    uint64_t                req_gen_               = 0;
+    uint64_t                done_gen_              = 0;
+    bool                    quit_                  = false;
+    std::thread             worker_;
+
+    // Applied state (worker thread, under lifecycle_mu_)
     LvsSlotConfig cfg_{};
-    std::string   primary_nic_ip_;
-    std::string   secondary_nic_ip_;
-    std::atomic<bool> enable_preview_{true};
-    bool          engine_active_ = false;
-    bool          transmitting_  = false;
-
+    bool          applied_once_       = false;
+    bool          engine_active_      = false;
+    bool          transmitting_       = false;
+    bool          source_unavailable_ = false;
     std::string   camera_uuid_;
     uint16_t      stream_id_ = 1u;
 
-    std::unique_ptr<IPhysicalCameraBackend> cam_backend_;
-    std::unique_ptr<IAudioInputBackend>     audio_backend_;
+    std::atomic<bool> enable_preview_{true};
+    std::atomic<bool> allow_virtual_{false};
+
+    std::shared_ptr<IPhysicalCameraBackend> cam_backend_;
+    std::shared_ptr<IAudioInputBackend>     audio_backend_;
     PreviewMailbox                          preview_mailbox_;
     yuv::PlanarI420Frame                    scaled_work_;
+
+    // Frame-path parameters (read per frame without locks)
+    std::atomic<int32_t> frame_w_{1920};
+    std::atomic<int32_t> frame_h_{1080};
+    std::atomic<int32_t> frame_rot_{0};
+    std::atomic<bool>    frame_mirror_{false};
 
     // ULLC-HE v12.2 Auto-Discovery Server + Live GPU/CPU Transmitter + Companion Audio Sender
     LvUllcCamServerHandle* ullc_srv_       = nullptr;
@@ -103,6 +195,11 @@ private:
     // Direct LVSP v1 Push Sender + Studio Tally Listener
     LvSenderHandle*        lvsp_tx_        = nullptr;
     LvTallyIntercomHandle* tally_handle_   = nullptr;
+    std::atomic<uint64_t>  tx_gen_{0};     // bumped (under tx_data_mu_) on every TX handle swap
+
+    PublishedState pub_;
+    LiveConfig     live_;
+    uint64_t       last_epoch_broadcast_ms_ = 0;
 
     // Live atomic / protected telemetry
     std::atomic<uint64_t> frames_captured_{0};
@@ -112,7 +209,7 @@ private:
     uint64_t              cap_fps_t0_ns_   = 0;
     uint32_t              cap_fps_cnt_     = 0;
     std::atomic<uint8_t>  lvsp_tally_{0};
-    int32_t               assigned_gpu_    = -1;
+    std::atomic<int32_t>  assigned_gpu_{-1};
 
     mutable std::mutex    meta_mu_;
     std::string           cap_fmt_label_   = "-";
@@ -144,6 +241,10 @@ private:
     void maintenance_loop();
 
     mutable std::mutex cfg_mu_;
+    mutable std::mutex tel_mu_;
+    std::string        cached_lan_ip_;
+    int32_t            cached_gpu_count_ = -1;
+    std::string        cached_gpu_name_;
     LvsEngineConfig    cfg_{};
     std::string        resolved_cfg_path_;
     std::atomic<bool>  running_{false};

@@ -100,8 +100,18 @@ bool is_probable_virtual_camera(const std::string& friendly_name, const std::str
     if (is_lanvid_own_virtual_camera(friendly_name, device_id)) return true;
     const std::string nl = to_lower_ascii(friendly_name);
     const std::string dl = to_lower_ascii(device_id);
-    if (nl.find("virtual camera") != std::string::npos ||
-        nl.find("virtualcam") != std::string::npos ||
+    if (nl.find("virtual") != std::string::npos ||
+        nl.find("vcam") != std::string::npos ||
+        nl.find("ndi webcam") != std::string::npos ||
+        nl.find("ndi video") != std::string::npos ||
+        nl.find("obs-camera") != std::string::npos ||
+        nl.find("manycam") != std::string::npos ||
+        nl.find("snap camera") != std::string::npos ||
+        nl.find("xsplit") != std::string::npos ||
+        nl.find("droidcam") != std::string::npos ||
+        nl.find("iriun") != std::string::npos ||
+        nl.find("epoccam") != std::string::npos ||
+        dl.find("root#media#") != std::string::npos ||
         dl.find("sw\\{860bb310-5d01-11d0-bd3b-00a0c911ce86}") != std::string::npos) {
         return true;
     }

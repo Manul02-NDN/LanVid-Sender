@@ -461,7 +461,7 @@ void SenderApp::render_single_tile(int slot_idx, ImVec2 p0, ImVec2 p1, bool is_s
     // 2. Reverse Studio Tally Border (Red = PGM ON AIR, Green = PREVIEW, Blue = LAN STANDBY, Gray = Idle)
     ImVec4 border_col = pal.border;
     float  border_w   = 1.2f;
-    if (st.enabled && st.run_state == LVS_SLOT_RECONNECTING) {
+    if (st.enabled && (st.run_state == LVS_SLOT_RECONNECTING || st.run_state == LVS_SLOT_ERROR)) {
         border_col = pal.accent_amber;
         border_w   = 2.2f;
     } else if (st.enabled && st.run_state == LVS_SLOT_STREAMING && st.tally_state == LVS_TALLY_PROGRAM) {
@@ -475,6 +475,13 @@ void SenderApp::render_single_tile(int slot_idx, ImVec2 p0, ImVec2 p1, bool is_s
         border_w   = 1.6f;
     }
     dl->AddRect(p0, p1, to_u32(border_col), rounding, 0, border_w);
+
+    if (st.enabled && st.run_state == LVS_SLOT_ERROR) {
+        const char* err_lbl = (lang_ == UiLang::Uk) ? "Джерело недоступне" : "Source unavailable";
+        const ImVec2 esz    = ImGui::CalcTextSize(err_lbl);
+        dl->AddText(ImVec2((p0.x + p1.x - esz.x) * 0.5f, (p0.y + p1.y - esz.y) * 0.5f),
+                    to_u32(pal.accent_amber), err_lbl);
+    }
 
     // 3. Empty Slot Card vs Live HUD Controls
     if (!st.enabled) {
@@ -1038,6 +1045,8 @@ void SenderApp::render_telemetry_tab(const StudioPalette& pal, ImVec2 pos, ImVec
             ImGui::TableSetColumnIndex(3);
             if (!st.enabled) {
                 ImGui::TextColored(pal.text_muted, "OFF");
+            } else if (st.run_state == LVS_SLOT_ERROR) {
+                ImGui::TextColored(pal.accent_amber, "%s", lang_ == UiLang::Uk ? "ДЖЕРЕЛО НЕДОСТУПНЕ" : "SOURCE UNAVAILABLE");
             } else if (st.run_state == LVS_SLOT_RECONNECTING) {
                 ImGui::TextColored(pal.accent_amber, "RECONNECTING");
             } else if (st.run_state == LVS_SLOT_STREAMING) {

@@ -149,6 +149,18 @@ if(LVS_BUILD_TESTS)
   lvs_copy_windows_runtime_dlls(test_sender_9streams)
   add_test(NAME test_sender_9streams COMMAND test_sender_9streams WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   set_tests_properties(test_sender_9streams PROPERTIES TIMEOUT 90)
+
+  add_executable(test_sender_stress tests/test_sender_stress.cpp)
+  target_include_directories(test_sender_stress PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(test_sender_stress PRIVATE lanvid_sender_core_static)
+  if(WIN32)
+    target_link_libraries(test_sender_stress PRIVATE ws2_32)
+  endif()
+  lvs_configure_target(test_sender_stress)
+  lvs_apply_runtime_rpath(test_sender_stress)
+  lvs_copy_windows_runtime_dlls(test_sender_stress)
+  add_test(NAME test_sender_stress COMMAND test_sender_stress WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  set_tests_properties(test_sender_stress PROPERTIES TIMEOUT 180)
 endif()
 
 # ---- 5. Native Cross-Platform Desktop UI ----
