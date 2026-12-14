@@ -520,66 +520,18 @@ std::vector<LvsPhysicalCameraInfo> enumerate_os_physical_cameras(bool include_vi
             LvsPhysicalCameraInfo info{};
             copy_cstr(info.device_id, sizeof(info.device_id), sym.c_str());
             copy_cstr(info.friendly_name, sizeof(info.friendly_name), nm.c_str());
-            info.is_virtual   = is_vcam ? 1u : 0u;
-            info.is_synthetic = 0u;
-
-            // Lightly probe native media modes if the device is not currently locked exclusively
-            IMFMediaSource* src = nullptr;
-            if (SUCCEEDED(devices[i]->ActivateObject(__uuidof(IMFMediaSource),
-                                                     reinterpret_cast<void**>(&src))) && src) {
-                IAMCameraControl* cc = nullptr;
-                if (SUCCEEDED(src->QueryInterface(__uuidof(IAMCameraControl),
-                                                  reinterpret_cast<void**>(&cc))) && cc) {
-                    info.supports_optics = 1u;
-                    cc->Release();
-                }
-
-                IMFSourceReader* rdr = nullptr;
-                if (SUCCEEDED(::MFCreateSourceReaderFromMediaSource(src, nullptr, &rdr)) && rdr) {
-                    for (DWORD midx = 0; info.mode_count < LVS_MAX_CAMERA_MODES; ++midx) {
-                        IMFMediaType* mt = nullptr;
-                        if (FAILED(rdr->GetNativeMediaType(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
-                                                           midx, &mt)) || !mt) {
-                            break;
-                        }
-                        UINT32 w = 0, h = 0, fn = 30, fd = 1;
-                        GUID sub{};
-                        (void)mt->GetGUID(MF_MT_SUBTYPE, &sub);
-                        if (SUCCEEDED(MFGetAttributeSize(mt, MF_MT_FRAME_SIZE, &w, &h)) && w >= 160 && h >= 90) {
-                            (void)MFGetAttributeRatio(mt, MF_MT_FRAME_RATE, &fn, &fd);
-                            const int fps = (fd > 0) ? std::max(1, int(std::lround(double(fn) / double(fd)))) : 30;
-                            const char* fmt_s = subtype_to_short_name(sub);
-                            bool dup = false;
-                            for (uint8_t k = 0; k < info.mode_count; ++k) {
-                                if (info.modes[k].width == int32_t(w) &&
-                                    info.modes[k].height == int32_t(h) &&
-                                    info.modes[k].fps == fps) {
-                                    dup = true;
-                                    break;
-                                }
-                            }
-                            if (!dup) {
-                                auto& m  = info.modes[info.mode_count++];
-                                m.width  = int32_t(w);
-                                m.height = int32_t(h);
-                                m.fps    = fps;
-                                copy_cstr(m.pixel_format, sizeof(m.pixel_format), fmt_s);
-                            }
-                        }
-                        mt->Release();
-                    }
-                    rdr->Release();
-                }
-                (void)src->Shutdown();
-                src->Release();
-            }
-
-            if (info.mode_count == 0) {
-                info.mode_count = 3;
-                info.modes[0]   = {1920, 1080, 60, "NV12"};
-                info.modes[1]   = {1920, 1080, 30, "NV12"};
-                info.modes[2]   = {1280,  720, 60, "NV12"};
-            }
+            info.is_virtual      = is_vcam ? 1u : 0u;
+            info.is_synthetic    = 0u;
+            info.supports_optics = (sym.find("usb#") != std::string::npos ||
+                                    sym.find("USB#") != std::string::npos) ? 1u : 0u;
+            // Avoid calling `ActivateObject()` during enumeration: opening every USB/DirectShow driver on Windows
+            // flashes webcam LEDs, can block on busy/headless virtual drivers, and adds 300-800 ms latency.
+            // Exact native `GetNativeMediaType` stream formats are selected inside `open_session()` on actual open.
+            info.mode_count = 4;
+            info.modes[0]   = {1920, 1080, 60, "NV12"};
+            info.modes[1]   = {1920, 1080, 30, "NV12"};
+            info.modes[2]   = {1280,  720, 60, "NV12"};
+            info.modes[3]   = {1280,  720, 30, "NV12"};
 
             out.push_back(info);
             devices[i]->Release();

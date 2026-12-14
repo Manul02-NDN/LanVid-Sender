@@ -108,7 +108,7 @@ jobs:
 
       - name: Run 9-Camera Unit & End-to-End LanVid Integration Tests
         shell: bash
-        run: ctest --test-dir build --output-on-failure -V
+        run: ctest --test-dir build --output-on-failure -V --timeout 90
 
       - name: Run ASan/UBSan Backend Tests (macOS & Linux)
         if: runner.os != 'Windows'

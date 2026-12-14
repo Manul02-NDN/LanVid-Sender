@@ -148,6 +148,7 @@ if(LVS_BUILD_TESTS)
   lvs_apply_runtime_rpath(test_sender_9streams)
   lvs_copy_windows_runtime_dlls(test_sender_9streams)
   add_test(NAME test_sender_9streams COMMAND test_sender_9streams WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  set_tests_properties(test_sender_9streams PROPERTIES TIMEOUT 90)
 endif()
 
 # ---- 5. Native Cross-Platform Desktop UI ----

@@ -409,6 +409,7 @@ bool test_9_simultaneous_ullc_discovery_and_live_tx() {
 }  // namespace
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("=== LanVid Sender v3.1.0 Automated Test Suite ===\n");
     if (!test_abi_and_loopback_guard()) return 1;
     if (!test_config_store_roundtrip()) return 1;
