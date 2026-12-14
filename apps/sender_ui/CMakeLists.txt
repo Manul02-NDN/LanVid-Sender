@@ -66,6 +66,9 @@ set(LVS_UI_SOURCES
 )
 
 add_executable(lanvid_sender_app ${LVS_UI_SOURCES})
+if(WIN32)
+  target_sources(lanvid_sender_app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/resources/lanvid_sender.rc)
+endif()
 set_target_properties(lanvid_sender_app PROPERTIES
   OUTPUT_NAME "LanVidSender"
 )

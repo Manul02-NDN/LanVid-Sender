@@ -1,0 +1,3 @@
+// Windows resources: application icon (first icon = Explorer, taskbar and SDL/Qt window class icon).
+// Source artwork: lanvid/scripts/generate_app_icons.py
+IDI_ICON1 ICON "lanvid_sender.ico"
