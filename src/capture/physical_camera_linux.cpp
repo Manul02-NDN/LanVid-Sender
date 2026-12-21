@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -48,7 +49,11 @@ public:
     }
 
     void stop() override {
-        running_.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(stop_mu_);
+            running_.store(false, std::memory_order_release);
+        }
+        stop_cv_.notify_all();
         if (worker_.joinable()) worker_.join();
     }
 
@@ -65,6 +70,13 @@ private:
         size_t len = 0;
     };
 
+    void wait_before_retry(int ms) {
+        std::unique_lock<std::mutex> lk(stop_mu_);
+        stop_cv_.wait_for(lk, std::chrono::milliseconds(ms), [this]() {
+            return !running_.load(std::memory_order_acquire);
+        });
+    }
+
     void loop() {
         yuv::PlanarI420Frame frame;
         yuv::PlanarI420Frame slate;
@@ -78,9 +90,7 @@ private:
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now().time_since_epoch()).count());
                 if (cb_) cb_(slate, ts_ns, "NO_SIG", true);
-                for (int i = 0; i < 10 && running_.load(std::memory_order_acquire); ++i) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                }
+                wait_before_retry(500);
                 continue;
             }
 
@@ -103,7 +113,7 @@ private:
                 if (::ioctl(fd, VIDIOC_S_FMT, &fmt) < 0) {
                     ::close(fd);
                     reconnecting_.store(true, std::memory_order_release);
-                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                    wait_before_retry(500);
                     continue;
                 }
             }
@@ -126,7 +136,7 @@ private:
             if (::ioctl(fd, VIDIOC_REQBUFS, &reqb) < 0 || reqb.count < 2) {
                 ::close(fd);
                 reconnecting_.store(true, std::memory_order_release);
-                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                wait_before_retry(500);
                 continue;
             }
 
@@ -151,7 +161,7 @@ private:
                 }
                 ::close(fd);
                 reconnecting_.store(true, std::memory_order_release);
-                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                wait_before_retry(500);
                 continue;
             }
 
@@ -198,10 +208,12 @@ private:
     int                  req_fps_    = 60;
     std::atomic<bool>    running_{false};
     std::atomic<bool>    reconnecting_{false};
-    CapturedI420Callback cb_;
-    std::thread          worker_;
-    mutable std::mutex   mu_;
-    std::string          friendly_name_;
+    CapturedI420Callback    cb_;
+    std::thread             worker_;
+    mutable std::mutex      mu_;
+    std::mutex              stop_mu_;
+    std::condition_variable stop_cv_;
+    std::string             friendly_name_;
 };
 
 }  // namespace

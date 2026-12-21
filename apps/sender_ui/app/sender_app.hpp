@@ -102,8 +102,9 @@ private:
     std::deque<float>   hist_enc_ms_;
 
     std::string         toast_msg_;
-    uint64_t            toast_until_ms_ = 0;
-    bool                toast_err_      = false;
+    uint64_t            toast_until_ms_   = 0;
+    bool                toast_err_        = false;
+    bool                cfg_save_pending_ = false;
 };
 
 }  // namespace lvs::ui

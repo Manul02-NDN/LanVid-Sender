@@ -268,21 +268,25 @@ void SenderSlotCoordinator::worker_loop() {
     }
 }
 
-bool SenderSlotCoordinator::is_source_unavailable(const char* video_device_id) const {
+bool SenderSlotCoordinator::is_source_unavailable(const char* camera_name,
+                                                  const char* video_device_id) const {
     if (!video_device_id || video_device_id[0] == '\0') return false;
     if (std::strncmp(video_device_id, "synthetic:", 10) == 0) return false;
+    const std::string cname = camera_name ? camera_name : "";
+    // Strict anti-loopback invariant: never capture LanVid's own Virtual Camera output (`LanVid Cam 1..9`).
+    if (is_lanvid_own_virtual_camera(cname, video_device_id)) return true;
     if (allow_virtual_.load(std::memory_order_acquire)) return false;
     // Saved virtual cameras (e.g. NDI Webcam / OBS Virtual Camera software devices) are not opened
     // unless the user explicitly enabled virtual cameras: without an active source their
     // Media Foundation stream never delivers a sample.
-    return is_probable_virtual_camera(std::string(), video_device_id);
+    return is_probable_virtual_camera(cname, video_device_id);
 }
 
 void SenderSlotCoordinator::reconcile_locked(const LvsSlotConfig& next, bool engine_active, int tx_req) {
     const LvsSlotConfig old   = cfg_;
     const bool first          = !applied_once_;
     const bool has_dev        = next.enabled && next.video_device_id[0] != '\0';
-    const bool unavailable    = has_dev && is_source_unavailable(next.video_device_id);
+    const bool unavailable    = has_dev && is_source_unavailable(next.camera_name, next.video_device_id);
     const bool cap_should     = engine_active && has_dev && !unavailable;
 
     const bool dev_changed = first || std::strcmp(old.video_device_id, next.video_device_id) != 0;
@@ -348,11 +352,12 @@ void SenderSlotCoordinator::reconcile_locked(const LvsSlotConfig& next, bool eng
         audio_backend_->set_gain_and_mute(cfg_.audio_gain_db, cfg_.audio_muted != 0);
     }
 
-    // 5. TX start or live bitrate update.
+    // 5. TX start or live hot-parameter update (bitrate + broadcast camera name, zero hardware restart).
     if (want_tx && !transmitting_) {
         start_tx_locked();
     } else if (transmitting_) {
         apply_live_bitrate_locked(old);
+        apply_live_name_locked(old);
     }
 
     publish_locked();
@@ -447,6 +452,44 @@ void SenderSlotCoordinator::apply_live_bitrate_locked(const LvsSlotConfig& old_c
                                     ust.active_width, ust.active_height, 0u);
     }
 #endif
+}
+
+void SenderSlotCoordinator::apply_live_name_locked(const LvsSlotConfig& old_cfg) {
+    if (std::strcmp(old_cfg.camera_name, cfg_.camera_name) == 0) return;
+
+    if (cfg_.protocol_mode == LVS_PROTO_LVSP_PUSH) {
+        const char* dst_ip = (cfg_.dest_ip[0] != '\0') ? cfg_.dest_ip : "127.0.0.1";
+        LvTallyIntercomHandle* new_tally =
+            lv_tally_intercom_create_camera(dst_ip, 5022u, stream_id_, cfg_.camera_name);
+        if (new_tally) {
+            lv_camera_set_tally_callback(new_tally, &SenderSlotCoordinator::lvsp_tally_cb, this);
+            lv_tally_intercom_update_camera_telemetry(new_tally, 100u, 36);
+        }
+        LvTallyIntercomHandle* old_tally = nullptr;
+        {
+            std::lock_guard<std::mutex> tlk(tx_data_mu_);
+            old_tally     = tally_handle_;
+            tally_handle_ = new_tally;
+        }
+        if (old_tally) {
+            lv_tally_intercom_destroy(old_tally);
+        }
+    } else {
+        bool stream_active = false;
+#if defined(LVS_HAS_ULLC_TX)
+        {
+            std::lock_guard<std::mutex> tlk(tx_data_mu_);
+            stream_active = (ullc_tx_ && ullc_tx_->is_running());
+        }
+#endif
+        // Refresh standby LAN discovery & LVSP responder name without dropping an active TCP control session.
+        if (!stream_active && ullc_srv_) {
+            LvUllcCamServerHandle* old_srv = ullc_srv_;
+            ullc_srv_ = nullptr;
+            lv_ullc_cam_server_destroy(old_srv);
+            start_ullc_standby_server_locked();
+        }
+    }
 }
 
 int SenderSlotCoordinator::force_keyframe() {

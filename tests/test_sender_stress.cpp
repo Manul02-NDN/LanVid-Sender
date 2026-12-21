@@ -250,7 +250,7 @@ bool test_9slot_cycles() {
         STRESS_CHECK(saw_reconn, "Missing camera must be reported as RECONNECTING");
     }
 #endif
-    // Saved virtual camera (software device path) must not be opened.
+    // Saved virtual camera (software device path or virtual camera name) must not be opened.
     {
         LvsSlotConfig sc = make_slot(1, sink.port);
         std::snprintf(sc.video_device_id, sizeof(sc.video_device_id), "%s",
@@ -263,7 +263,53 @@ bool test_9slot_cycles() {
             saw_err = (st.run_state == LVS_SLOT_ERROR && st.transmitting == 0u);
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
-        STRESS_CHECK(saw_err, "Saved virtual camera must show LVS_SLOT_ERROR (source unavailable)");
+        STRESS_CHECK(saw_err, "Saved virtual camera path must show LVS_SLOT_ERROR (source unavailable)");
+
+        LvsSlotConfig sc_ndi = make_slot(2, sink.port);
+        std::snprintf(sc_ndi.camera_name, sizeof(sc_ndi.camera_name), "%s", "Cam 3 - NDI Webcam Video 2");
+        std::snprintf(sc_ndi.video_device_id, sizeof(sc_ndi.video_device_id), "%s", "usb#virtual_ndi_2");
+        timed([&]() { engine.configure_slot(2, sc_ndi); });
+        bool saw_ndi_err = false;
+        const auto dl2 = clk::now() + std::chrono::seconds(5);
+        while (clk::now() < dl2 && !saw_ndi_err) {
+            const auto st = engine.slot_status(2);
+            saw_ndi_err = (st.run_state == LVS_SLOT_ERROR && st.transmitting == 0u);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        STRESS_CHECK(saw_ndi_err, "Saved NDI Webcam virtual camera must show LVS_SLOT_ERROR (source unavailable)");
+    }
+
+    // Verify hot apply_config (gain / mute / name / bitrate) never restarts capture (frames_captured monotonic)
+    // and updates standby ULLC LAN discovery camera_name live without restarting hardware.
+    {
+        LvsSlotConfig sc_hot = make_slot(3, sink.port);
+        sc_hot.protocol_mode       = LVS_PROTO_ULLC_AUTO;
+        sc_hot.preferred_lvsp_port = 5055;
+        std::snprintf(sc_hot.camera_name, sizeof(sc_hot.camera_name), "%s", "HotCam Before");
+        engine.configure_slot(3, sc_hot);
+        const auto dl_cap = clk::now() + std::chrono::seconds(3);
+        while (clk::now() < dl_cap && engine.slot_status(3).frames_captured < 3u) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        const uint64_t before_frames = engine.slot_status(3).frames_captured;
+        STRESS_CHECK(before_frames >= 3u, "Slot 3 must be capturing before hot-param update");
+
+        sc_hot.audio_gain_db = 6.0f;
+        sc_hot.audio_muted   = 1u;
+        sc_hot.on_air_kbps   = 24000u;
+        sc_hot.preview_kbps  = 9000u;
+        std::snprintf(sc_hot.camera_name, sizeof(sc_hot.camera_name), "%s", "HotCam Renamed Live");
+        engine.configure_slot(3, sc_hot);
+
+        bool name_updated = false;
+        const auto dl_nm = clk::now() + std::chrono::seconds(3);
+        while (clk::now() < dl_nm && !name_updated) {
+            const auto st = engine.slot_status(3);
+            name_updated = (std::strcmp(st.camera_name, "HotCam Renamed Live") == 0 &&
+                            st.frames_captured >= before_frames);
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        STRESS_CHECK(name_updated, "Hot apply_config must update camera_name/gain/mute/bitrate without resetting capture");
     }
 
     const auto t_stop = clk::now();

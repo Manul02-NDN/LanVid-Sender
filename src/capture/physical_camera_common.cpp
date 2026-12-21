@@ -4,8 +4,10 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 namespace lvs {
@@ -57,7 +59,10 @@ public:
                 if (next_tick < now - period * 2) {
                     next_tick = now;
                 } else if (next_tick > now) {
-                    std::this_thread::sleep_until(next_tick);
+                    std::unique_lock<std::mutex> lk(stop_mu_);
+                    stop_cv_.wait_until(lk, next_tick, [this]() {
+                        return !running_.load(std::memory_order_acquire);
+                    });
                 }
             }
         });
@@ -65,7 +70,11 @@ public:
     }
 
     void stop() override {
-        running_.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(stop_mu_);
+            running_.store(false, std::memory_order_release);
+        }
+        stop_cv_.notify_all();
         if (worker_.joinable()) worker_.join();
     }
 
@@ -74,13 +83,15 @@ public:
     std::string friendly_name() const override { return "SMPTE HD Color Bars (Test Signal)"; }
 
 private:
-    int                  slot_index_ = 0;
-    int                  width_      = 1920;
-    int                  height_     = 1080;
-    int                  fps_        = 60;
-    std::atomic<bool>    running_{false};
-    CapturedI420Callback cb_;
-    std::thread          worker_;
+    int                     slot_index_ = 0;
+    int                     width_      = 1920;
+    int                     height_     = 1080;
+    int                     fps_        = 60;
+    std::atomic<bool>       running_{false};
+    std::mutex              stop_mu_;
+    std::condition_variable stop_cv_;
+    CapturedI420Callback    cb_;
+    std::thread             worker_;
 };
 
 }  // namespace

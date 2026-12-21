@@ -107,15 +107,25 @@ public:
 
                 next_tick += std::chrono::milliseconds(10);
                 const auto now = clock::now();
-                if (next_tick < now - std::chrono::milliseconds(20)) next_tick = now;
-                else if (next_tick > now) std::this_thread::sleep_until(next_tick);
+                if (next_tick < now - std::chrono::milliseconds(20)) {
+                    next_tick = now;
+                } else if (next_tick > now) {
+                    std::unique_lock<std::mutex> lk(stop_mu_);
+                    stop_cv_.wait_until(lk, next_tick, [this]() {
+                        return !running_.load(std::memory_order_acquire);
+                    });
+                }
             }
         });
         return true;
     }
 
     void stop() override {
-        running_.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(stop_mu_);
+            running_.store(false, std::memory_order_release);
+        }
+        stop_cv_.notify_all();
         if (worker_.joinable()) worker_.join();
         peak_db_.store(-120.0f, std::memory_order_relaxed);
         rms_db_.store(-120.0f, std::memory_order_relaxed);
@@ -132,6 +142,8 @@ public:
 private:
     int                      slot_index_ = 0;
     std::atomic<bool>        running_{false};
+    std::mutex               stop_mu_;
+    std::condition_variable  stop_cv_;
     std::atomic<float>       gain_db_{0.0f};
     std::atomic<bool>        muted_{false};
     std::atomic<float>       peak_db_{-120.0f};

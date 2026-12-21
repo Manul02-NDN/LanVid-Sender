@@ -1,6 +1,7 @@
 #include "app/sender_app.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -12,6 +13,29 @@ namespace {
 void copy_cstr(char* dst, size_t cap, const char* src) noexcept {
     if (!dst || cap == 0u) return;
     std::snprintf(dst, cap, "%s", src ? src : "");
+}
+
+bool is_saved_virtual_camera_entry(const char* friendly_name, const char* device_id) {
+    auto lower = [](const char* s) {
+        std::string out = s ? s : "";
+        for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return out;
+    };
+    const std::string nl = lower(friendly_name);
+    const std::string dl = lower(device_id);
+    if (dl.rfind("synthetic:", 0) == 0) return false;
+    return nl.find("lanvid cam ") != std::string::npos ||
+           nl.find("lanvid program") != std::string::npos ||
+           nl.find("lanvid virtual") != std::string::npos ||
+           nl.find("ndi webcam") != std::string::npos ||
+           nl.find("ndi video") != std::string::npos ||
+           nl.find("virtual") != std::string::npos ||
+           nl.find("vcam") != std::string::npos ||
+           nl.find("obs-camera") != std::string::npos ||
+           dl.find("root#media#") != std::string::npos ||
+           dl.find("lanvid:vcam:") != std::string::npos ||
+           dl.find("b4c8e310-7a2d-4f91-9e52-3d6a1c8f4b") != std::string::npos ||
+           dl.find("sw\\{860bb310-5d01-11d0-bd3b-00a0c911ce86}") != std::string::npos;
 }
 
 ImVec2 fit_16_9_rect(ImVec2 avail, ImVec2* out_offset) noexcept {
@@ -53,6 +77,7 @@ bool SenderApp::init(SDL_Window* win, SDL_Renderer* renderer, const LaunchOption
         loaded_existing = (lvs_load_config("", &cfg_) == LVS_OK);
     }
 
+    bool sanitized = false;
     if (opts.demo_9cam) {
         for (int i = 0; i < LVS_MAX_SLOTS; ++i) {
             auto& s         = cfg_.slots[i];
@@ -65,6 +90,17 @@ bool SenderApp::init(SDL_Window* win, SDL_Renderer* renderer, const LaunchOption
             copy_cstr(s.video_device_id, sizeof(s.video_device_id), "synthetic:smpte_bars");
             copy_cstr(s.audio_device_id, sizeof(s.audio_device_id), "synthetic:tone");
             std::snprintf(s.camera_name, sizeof(s.camera_name), "Demo Cam %d", i + 1);
+        }
+    } else if (loaded_existing && cfg_.show_virtual_cameras == 0u) {
+        // Sanitize stale pre-v3.3 auto-populated virtual cameras (e.g. NDI Webcam Video 2/3/4) from saved .ini
+        for (int i = 0; i < LVS_MAX_SLOTS; ++i) {
+            auto& s = cfg_.slots[i];
+            if (s.video_device_id[0] != '\0' &&
+                is_saved_virtual_camera_entry(s.camera_name, s.video_device_id)) {
+                s = lvs::SenderEngine::default_slot_config(i);
+                s.enabled = 0u;
+                sanitized = true;
+            }
         }
     } else if (!loaded_existing) {
         // Zero-config first launch: auto-populate any plugged-in physical cameras into Slots 1..N!
@@ -82,10 +118,18 @@ bool SenderApp::init(SDL_Window* win, SDL_Renderer* renderer, const LaunchOption
         }
     }
 
-    return engine_.start(cfg_) == LVS_OK;
+    const bool ok = (engine_.start(cfg_) == LVS_OK);
+    if (ok && sanitized && !ephemeral_) {
+        (void)engine_.save_config();
+    }
+    return ok;
 }
 
 void SenderApp::shutdown() {
+    if (cfg_save_pending_ && !ephemeral_) {
+        (void)engine_.save_config();
+        cfg_save_pending_ = false;
+    }
     for (auto& t : textures_) t.destroy();
     engine_.stop();
 }
@@ -717,6 +761,7 @@ void SenderApp::render_cameras_and_slots_tab(const StudioPalette& pal, ImVec2 po
     LvsSlotConfig sc   = engine_.slot_config(si);
     const auto& st     = statuses_[size_t(si)];
     bool cfg_changed   = false;
+    bool persist_now   = false;
 
     if (fonts_.medium) ImGui::PushFont(fonts_.medium);
     ImGui::Text(lang_ == UiLang::Uk ? "Налаштування Слота %d" : "Slot %d Configuration", si + 1);
@@ -730,6 +775,7 @@ void SenderApp::render_cameras_and_slots_tab(const StudioPalette& pal, ImVec2 po
             copy_cstr(sc.video_device_id, sizeof(sc.video_device_id), hw_cameras_.front().device_id);
         }
         cfg_changed = true;
+        persist_now = true;
     }
     ImGui::SameLine();
     if (sc.enabled) {
@@ -762,8 +808,10 @@ void SenderApp::render_cameras_and_slots_tab(const StudioPalette& pal, ImVec2 po
     ImGui::SetNextItemWidth(320.0f);
     if (ImGui::InputText(lang_ == UiLang::Uk ? "Ім'я камери в мережі (OBS / Monitor)" : "Broadcast Camera Name",
                          sc.camera_name, sizeof(sc.camera_name))) {
-        cfg_changed = true;
+        cfg_changed       = true;
+        cfg_save_pending_ = true;
     }
+    if (ImGui::IsItemDeactivatedAfterEdit()) persist_now = true;
 
     // Physical Video Source Combo
     const char* cur_cam_label = sc.video_device_id[0] ? sc.video_device_id : "(Не обрано)";
@@ -781,6 +829,7 @@ void SenderApp::render_cameras_and_slots_tab(const StudioPalette& pal, ImVec2 po
                 copy_cstr(sc.video_device_id, sizeof(sc.video_device_id), c.device_id);
                 sc.enabled  = 1u;
                 cfg_changed = true;
+                persist_now = true;
             }
         }
         ImGui::EndCombo();
@@ -796,6 +845,7 @@ void SenderApp::render_cameras_and_slots_tab(const StudioPalette& pal, ImVec2 po
         else if (res_idx == 1) { sc.width = 1280; sc.height = 720; }
         else { sc.width = 640; sc.height = 360; }
         cfg_changed = true;
+        persist_now = true;
     }
 
     const int kFpsVals[5]      = {60, 50, 30, 25, 24};
@@ -809,6 +859,7 @@ void SenderApp::render_cameras_and_slots_tab(const StudioPalette& pal, ImVec2 po
     if (studio_segmented("##fps_seg", fps_labels, 5, &fps_idx, pal, 28.0f)) {
         sc.fps      = kFpsVals[fps_idx];
         cfg_changed = true;
+        persist_now = true;
     }
 
     bool mir = (sc.mirror_horizontal != 0u);
@@ -818,6 +869,7 @@ void SenderApp::render_cameras_and_slots_tab(const StudioPalette& pal, ImVec2 po
     if (studio_toggle("##mir_h", &mir, pal)) {
         sc.mirror_horizontal = mir ? 1u : 0u;
         cfg_changed          = true;
+        persist_now          = true;
     }
     ImGui::SameLine(0.0f, 18.0f);
     ImGui::TextColored(pal.text_secondary, "%s", lang_ == UiLang::Uk ? "Переворот 180°:" : "Flip 180°:");
@@ -825,6 +877,7 @@ void SenderApp::render_cameras_and_slots_tab(const StudioPalette& pal, ImVec2 po
     if (studio_toggle("##rot180", &flip180, pal)) {
         sc.rotation_deg = flip180 ? 180 : 0;
         cfg_changed     = true;
+        persist_now     = true;
     }
 
     ImGui::Separator();
@@ -845,6 +898,7 @@ void SenderApp::render_cameras_and_slots_tab(const StudioPalette& pal, ImVec2 po
             if (ImGui::Selectable(a.friendly_name, sel)) {
                 copy_cstr(sc.audio_device_id, sizeof(sc.audio_device_id), a.device_id);
                 cfg_changed = true;
+                persist_now = true;
             }
         }
         ImGui::EndCombo();
@@ -853,8 +907,10 @@ void SenderApp::render_cameras_and_slots_tab(const StudioPalette& pal, ImVec2 po
     ImGui::SetNextItemWidth(200.0f);
     if (ImGui::SliderFloat(lang_ == UiLang::Uk ? "Підсилення звуку (дБ)" : "Audio Gain (dB)",
                            &sc.audio_gain_db, -24.0f, 24.0f, "%+.1f dB")) {
-        cfg_changed = true;
+        cfg_changed       = true;
+        cfg_save_pending_ = true;
     }
+    if (ImGui::IsItemDeactivatedAfterEdit()) persist_now = true;
     ImGui::SameLine();
     bool aud_mute = (sc.audio_muted != 0u);
     ImGui::TextColored(pal.text_secondary, "Mute:");
@@ -862,6 +918,7 @@ void SenderApp::render_cameras_and_slots_tab(const StudioPalette& pal, ImVec2 po
     if (studio_toggle("##aud_mute", &aud_mute, pal)) {
         sc.audio_muted = aud_mute ? 1u : 0u;
         cfg_changed    = true;
+        persist_now    = true;
     }
     studio_vu_bar_horizontal(st.audio_peak_dbfs, st.audio_rms_dbfs, 320.0f, 8.0f, pal);
 
@@ -874,24 +931,29 @@ void SenderApp::render_cameras_and_slots_tab(const StudioPalette& pal, ImVec2 po
     if (studio_segmented("##proto_seg", lang_ == UiLang::Uk ? proto_uk : proto_en, 2, &pm, pal, 28.0f)) {
         sc.protocol_mode = uint8_t(pm);
         cfg_changed      = true;
+        persist_now      = true;
     }
 
     int pgm_mbps = int(sc.on_air_kbps / 1000u);
     ImGui::SetNextItemWidth(240.0f);
     if (ImGui::SliderInt(lang_ == UiLang::Uk ? "Бітрейт ON AIR (Мбіт/с)" : "ON AIR Bitrate (Mbps)",
                          &pgm_mbps, 6, 65, "%d Mbps")) {
-        sc.on_air_kbps = uint32_t(pgm_mbps * 1000);
-        cfg_changed    = true;
+        sc.on_air_kbps    = uint32_t(pgm_mbps * 1000);
+        cfg_changed       = true;
+        cfg_save_pending_ = true;
     }
+    if (ImGui::IsItemDeactivatedAfterEdit()) persist_now = true;
 
     if (sc.protocol_mode == LVS_PROTO_ULLC_AUTO) {
         int pvw_mbps = int(sc.preview_kbps / 1000u);
         ImGui::SetNextItemWidth(240.0f);
         if (ImGui::SliderInt(lang_ == UiLang::Uk ? "Бітрейт PREVIEW (Мбіт/с)" : "PREVIEW Bitrate (Mbps)",
                              &pvw_mbps, 4, 30, "%d Mbps")) {
-            sc.preview_kbps = uint32_t(pvw_mbps * 1000);
-            cfg_changed     = true;
+            sc.preview_kbps   = uint32_t(pvw_mbps * 1000);
+            cfg_changed       = true;
+            cfg_save_pending_ = true;
         }
+        if (ImGui::IsItemDeactivatedAfterEdit()) persist_now = true;
 
         // Multi-GPU Selector (e.g. Auto Balance across 2x GTX 1070 Ti vs pinned GPU0 / GPU1)
         std::string cur_gpu_lbl = (lang_ == UiLang::Uk) ? "Авто-баланс Multi-GPU (рекомендовано)" : "Auto Multi-GPU Balance";
@@ -908,12 +970,14 @@ void SenderApp::render_cameras_and_slots_tab(const StudioPalette& pal, ImVec2 po
                                   sc.gpu_device_index < 0)) {
                 sc.gpu_device_index = -1;
                 cfg_changed         = true;
+                persist_now         = true;
             }
             for (const auto& g : hw_gpus_) {
                 const std::string gl = "GPU " + std::to_string(g.index) + ": " + g.name;
                 if (ImGui::Selectable(gl.c_str(), sc.gpu_device_index == g.index)) {
                     sc.gpu_device_index = g.index;
                     cfg_changed         = true;
+                    persist_now         = true;
                 }
             }
             ImGui::EndCombo();
@@ -928,19 +992,24 @@ void SenderApp::render_cameras_and_slots_tab(const StudioPalette& pal, ImVec2 po
         if (studio_segmented("##lvsp_cdc", cdc_lbl, 3, &ci_sel, pal, 28.0f)) {
             sc.lvsp_codec = uint8_t(ci_sel);
             cfg_changed   = true;
+            persist_now   = true;
         }
         ImGui::SetNextItemWidth(200.0f);
         if (ImGui::InputText(lang_ == UiLang::Uk ? "IP приймача (Monitor)" : "Receiver IP",
                              sc.dest_ip, sizeof(sc.dest_ip))) {
-            cfg_changed = true;
+            cfg_changed       = true;
+            cfg_save_pending_ = true;
         }
+        if (ImGui::IsItemDeactivatedAfterEdit()) persist_now = true;
         ImGui::SameLine();
         int dport = int(sc.dest_port);
         ImGui::SetNextItemWidth(100.0f);
         if (ImGui::InputInt("UDP Port", &dport, 0, 0)) {
-            sc.dest_port = static_cast<uint16_t>(std::clamp(dport, 1024, 65535));
-            cfg_changed  = true;
+            sc.dest_port      = static_cast<uint16_t>(std::clamp(dport, 1024, 65535));
+            cfg_changed       = true;
+            cfg_save_pending_ = true;
         }
+        if (ImGui::IsItemDeactivatedAfterEdit()) persist_now = true;
         if (studio_pill_button("##scan_rx",
                                lang_ == UiLang::Uk ? "🔍 Знайти приймачі LanVid у мережі" : "🔍 Scan LAN Receivers",
                                pal.accent_blue_bg, pal.accent_blue_text, nullptr, 26.0f)) {
@@ -957,6 +1026,7 @@ void SenderApp::render_cameras_and_slots_tab(const StudioPalette& pal, ImVec2 po
                 copy_cstr(sc.dest_ip, sizeof(sc.dest_ip), pr.ip);
                 sc.dest_port = pr.port ? pr.port : 5006u;
                 cfg_changed  = true;
+                persist_now  = true;
             }
             ImGui::PopID();
         }
@@ -965,7 +1035,10 @@ void SenderApp::render_cameras_and_slots_tab(const StudioPalette& pal, ImVec2 po
     if (cfg_changed) {
         cfg_.slots[si] = sc;
         engine_.configure_slot(si, sc);
-        if (!ephemeral_) (void)engine_.save_config();
+    }
+    if ((persist_now || (cfg_save_pending_ && !ImGui::IsAnyItemActive())) && !ephemeral_) {
+        (void)engine_.save_config();
+        cfg_save_pending_ = false;
     }
 
     ImGui::EndChild();

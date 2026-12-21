@@ -116,9 +116,10 @@ private:
     void start_lvsp_push_tx_locked();
     void start_ullc_standby_server_locked();
     void apply_live_bitrate_locked(const LvsSlotConfig& old_cfg);
+    void apply_live_name_locked(const LvsSlotConfig& old_cfg);
     LiveConfig live_config() const;
     void publish_tx_cache(uint64_t gen, TxStatsCache tc);
-    bool is_source_unavailable(const char* video_device_id) const;
+    bool is_source_unavailable(const char* camera_name, const char* video_device_id) const;
 
     void on_captured_video_frame(const yuv::PlanarI420Frame& raw_frame,
                                  uint64_t ts_ns,
