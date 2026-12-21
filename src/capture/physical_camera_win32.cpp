@@ -234,6 +234,26 @@ public:
         has_pending_opt_ = true;
     }
 
+    void apply_color_control(const PhysicalColorControlReq& req) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        pending_color_     = req;
+        has_pending_color_ = true;
+        // Optimistically update role & seq if device is not yet open or is an HDMI card with 0 HW controls
+        if (req.reset_auto) {
+            color_tel_.studio_match_role = 0u;
+        } else if (req.studio_match_role <= 2u) {
+            color_tel_.studio_match_role = req.studio_match_role;
+        }
+        if ((color_tel_.phys_caps_mask & 0x1Fu) == 0u && req.ctrl_seq != 0u) {
+            color_tel_.applied_ctrl_seq = req.ctrl_seq;
+        }
+    }
+
+    PhysicalColorTelemetry query_color_telemetry() const override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return color_tel_;
+    }
+
 private:
     enum class OutFmt { NV12, YUY2, RGB32 };
 
@@ -241,16 +261,21 @@ private:
         IMFMediaSource*      source   = nullptr;
         IMFSourceReader*     reader   = nullptr;
         IAMCameraControl*    cam_ctrl = nullptr;
+        IAMVideoProcAmp*     proc_amp = nullptr;
         AsyncReaderCallback* async_cb = nullptr;
         OutFmt               out_fmt  = OutFmt::NV12;
         int                  width    = 0;
         int                  height   = 0;
         int                  stride   = 0;
+        long                 exp_base_stop = -5;
+        long                 exp_min_stop  = -11;
+        long                 exp_max_stop  = -1;
 
         void close() noexcept {
             if (async_cb) {
                 async_cb->abort();
             }
+            if (proc_amp) { proc_amp->Release(); proc_amp = nullptr; }
             if (cam_ctrl) { cam_ctrl->Release(); cam_ctrl = nullptr; }
             if (reader) {
                 (void)reader->Flush(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM));
@@ -374,6 +399,7 @@ private:
             return false;
         }
         (void)source->QueryInterface(__uuidof(IAMCameraControl), reinterpret_cast<void**>(&ses.cam_ctrl));
+        (void)source->QueryInterface(__uuidof(IAMVideoProcAmp), reinterpret_cast<void**>(&ses.proc_amp));
 
         ses.async_cb = new AsyncReaderCallback();
         IMFAttributes* r_attr = nullptr;
@@ -450,8 +476,228 @@ private:
             ses.close();
             return false;
         }
+        probe_color_capabilities(ses);
         set_active_cb(ses.async_cb);
         return true;
+    }
+
+    void probe_color_capabilities(OpenSession& ses) {
+        constexpr long kVideoProcAmpPowerLineFreq = 13; // KSPROPERTY_VIDEOPROCAMP_POWERLINE_FREQUENCY
+        uint8_t  caps    = 0x80u; // LV_CAM_PHYS_CAP_REPORTED (0x80 alone => raw HDMI capture card like ezcap!)
+        int16_t  min_ev  = -200;
+        int16_t  max_ev  = +200;
+        uint16_t cur_wb  = 5600u;
+        uint8_t  anti50  = 0u;
+
+        if (ses.cam_ctrl) {
+            long emin = 0, emax = 0, estep = 1, edef = -5, eflags = 0;
+            if (SUCCEEDED(ses.cam_ctrl->GetRange(CameraControl_Exposure, &emin, &emax, &estep, &edef, &eflags)) &&
+                emax > emin && (eflags & CameraControl_Flags_Manual) != 0) {
+                caps |= 0x01u; // LV_CAM_PHYS_CAP_EV
+                if ((eflags & CameraControl_Flags_Auto) != 0) {
+                    caps |= 0x02u; // LV_CAM_PHYS_CAP_AE_LOCK
+                }
+                long cur_e = edef, cur_ef = 0;
+                if (SUCCEEDED(ses.cam_ctrl->Get(CameraControl_Exposure, &cur_e, &cur_ef))) {
+                    ses.exp_base_stop = std::clamp<long>(cur_e, emin, emax);
+                } else {
+                    ses.exp_base_stop = std::clamp<long>(edef, emin, emax);
+                }
+                ses.exp_min_stop = emin;
+                ses.exp_max_stop = emax;
+                min_ev = static_cast<int16_t>(std::clamp<long>((emin - ses.exp_base_stop) * 100L, -300L, -50L));
+                max_ev = static_cast<int16_t>(std::clamp<long>((emax - ses.exp_base_stop) * 100L, +50L, +300L));
+            }
+        }
+
+        if (ses.proc_amp) {
+            long wmin = 0, wmax = 0, wstep = 1, wdef = 5500, wflags = 0;
+            if (SUCCEEDED(ses.proc_amp->GetRange(VideoProcAmp_WhiteBalance, &wmin, &wmax, &wstep, &wdef, &wflags)) &&
+                wmax > wmin && (wflags & VideoProcAmp_Flags_Manual) != 0) {
+                caps |= 0x04u; // LV_CAM_PHYS_CAP_WB_KELVIN
+                if ((wflags & VideoProcAmp_Flags_Auto) != 0) {
+                    caps |= 0x08u; // LV_CAM_PHYS_CAP_WB_LOCK
+                }
+                long wcur = wdef, wcf = 0;
+                if (SUCCEEDED(ses.proc_amp->Get(VideoProcAmp_WhiteBalance, &wcur, &wcf))) {
+                    if (wmin >= 1500 && wmax <= 12000) {
+                        cur_wb = static_cast<uint16_t>(std::clamp<long>(wcur, 2200L, 9500L));
+                    } else {
+                        const double t = double(wcur - wmin) / double(std::max<long>(1, wmax - wmin));
+                        cur_wb = static_cast<uint16_t>(std::clamp<int>(int(2800.0 + t * 4700.0 + 0.5), 2200, 9500));
+                    }
+                }
+            }
+
+            const long kProcProps[4] = {
+                VideoProcAmp_Brightness, VideoProcAmp_Contrast, VideoProcAmp_Saturation, VideoProcAmp_Gain
+            };
+            for (long pr : kProcProps) {
+                long pmin = 0, pmax = 0, pstep = 1, pdef = 0, pflags = 0;
+                if (SUCCEEDED(ses.proc_amp->GetRange(pr, &pmin, &pmax, &pstep, &pdef, &pflags)) && pmax > pmin) {
+                    caps |= 0x10u; // LV_CAM_PHYS_CAP_UVC_PROCAMP
+                    break;
+                }
+            }
+
+            // Enforce 50 Hz studio LED anti-banding whenever UVC PowerLineFrequency is supported (1 = 50 Hz)
+            long fmin = 0, fmax = 0, fstep = 1, fdef = 1, fflags = 0;
+            if (SUCCEEDED(ses.proc_amp->GetRange(kVideoProcAmpPowerLineFreq, &fmin, &fmax, &fstep, &fdef, &fflags)) &&
+                1L >= fmin && 1L <= fmax) {
+                if (SUCCEEDED(ses.proc_amp->Set(kVideoProcAmpPowerLineFreq, 1L, VideoProcAmp_Flags_Manual))) {
+                    anti50 = 1u;
+                }
+            }
+        }
+
+        std::lock_guard<std::mutex> lk(mu_);
+        color_tel_.phys_caps_mask    = caps;
+        color_tel_.min_ev_x100       = min_ev;
+        color_tel_.max_ev_x100       = max_ev;
+        color_tel_.applied_wb_kelvin = cur_wb;
+        color_tel_.antibanding_50hz  = anti50;
+    }
+
+    void flush_color_controls(OpenSession& ses) {
+        PhysicalColorControlReq req{};
+        uint8_t caps = 0u;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!has_pending_color_) return;
+            req                = pending_color_;
+            has_pending_color_ = false;
+            caps               = color_tel_.phys_caps_mask;
+        }
+
+        constexpr long kVideoProcAmpPowerLineFreq = 13;
+        if (req.keep_antibanding_50 && ses.proc_amp) {
+            long fmin = 0, fmax = 0, fstep = 1, fdef = 1, fflags = 0;
+            if (SUCCEEDED(ses.proc_amp->GetRange(kVideoProcAmpPowerLineFreq, &fmin, &fmax, &fstep, &fdef, &fflags)) &&
+                1L >= fmin && 1L <= fmax) {
+                (void)ses.proc_amp->Set(kVideoProcAmpPowerLineFreq, 1L, VideoProcAmp_Flags_Manual);
+            }
+        }
+
+        uint8_t  lim_flags  = 0u;
+        int16_t  applied_ev = 0;
+        uint16_t applied_wb = 5600u;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            lim_flags  = color_tel_.limit_flags;
+            applied_ev = color_tel_.applied_ev_x100;
+            applied_wb = color_tel_.applied_wb_kelvin;
+        }
+
+        if (req.reset_auto) {
+            if (ses.cam_ctrl && (caps & 0x01u) != 0u) {
+                long emin = 0, emax = 0, estep = 1, edef = -5, eflags = 0;
+                if (SUCCEEDED(ses.cam_ctrl->GetRange(CameraControl_Exposure, &emin, &emax, &estep, &edef, &eflags))) {
+                    (void)ses.cam_ctrl->Set(CameraControl_Exposure, edef, CameraControl_Flags_Auto);
+                }
+            }
+            if (ses.proc_amp) {
+                long pmin = 0, pmax = 0, pstep = 1, pdef = 0, pflags = 0;
+                if (SUCCEEDED(ses.proc_amp->GetRange(VideoProcAmp_WhiteBalance, &pmin, &pmax, &pstep, &pdef, &pflags))) {
+                    (void)ses.proc_amp->Set(VideoProcAmp_WhiteBalance, pdef, VideoProcAmp_Flags_Auto);
+                }
+                const long kProcProps[4] = {
+                    VideoProcAmp_Brightness, VideoProcAmp_Contrast, VideoProcAmp_Saturation, VideoProcAmp_Gain
+                };
+                for (long pr : kProcProps) {
+                    if (SUCCEEDED(ses.proc_amp->GetRange(pr, &pmin, &pmax, &pstep, &pdef, &pflags))) {
+                        const long flg = ((pflags & VideoProcAmp_Flags_Auto) != 0) ? VideoProcAmp_Flags_Auto : VideoProcAmp_Flags_Manual;
+                        (void)ses.proc_amp->Set(pr, pdef, flg);
+                    }
+                }
+            }
+            std::lock_guard<std::mutex> lk(mu_);
+            color_tel_.studio_match_role = 0u;
+            color_tel_.limit_flags       = 0u;
+            color_tel_.applied_ev_x100   = 0;
+            color_tel_.applied_wb_kelvin = 5600u;
+            if (req.ctrl_seq != 0u) color_tel_.applied_ctrl_seq = req.ctrl_seq;
+            return;
+        }
+
+        // 1) Physical UVC Exposure Compensation (log2 seconds stops relative to exp_base_stop)
+        if (ses.cam_ctrl && (caps & 0x01u) != 0u) {
+            if (req.ae_lock == 0 && req.ev_x100 == -32768) {
+                (void)ses.cam_ctrl->Set(CameraControl_Exposure, ses.exp_base_stop, CameraControl_Flags_Auto);
+                lim_flags &= static_cast<uint8_t>(~(0x01u | 0x04u));
+                applied_ev = 0;
+            } else if (req.ev_x100 != -32768 || req.ae_lock == 1) {
+                const int req_ev = (req.ev_x100 != -32768) ? req.ev_x100 : int(applied_ev);
+                const long stop_off = static_cast<long>(std::lround(double(req_ev) / 100.0));
+                long target_stop = ses.exp_base_stop + stop_off;
+                if (target_stop <= ses.exp_min_stop || target_stop >= ses.exp_max_stop) {
+                    lim_flags |= 0x01u; // LV_CAM_PHYS_LIM_EV_CLAMPED
+                } else {
+                    lim_flags &= static_cast<uint8_t>(~0x01u);
+                }
+                target_stop = std::clamp<long>(target_stop, ses.exp_min_stop, ses.exp_max_stop);
+                if (SUCCEEDED(ses.cam_ctrl->Set(CameraControl_Exposure, target_stop, CameraControl_Flags_Manual))) {
+                    applied_ev = static_cast<int16_t>((target_stop - ses.exp_base_stop) * 100L);
+                    if (req.ae_lock == 1) lim_flags |= 0x04u;
+                }
+            }
+        }
+
+        // 2) Physical UVC White Balance Temperature (Kelvin)
+        if (ses.proc_amp && (caps & 0x04u) != 0u && req.wb_mode >= 0) {
+            long wmin = 0, wmax = 0, wstep = 1, wdef = 5500, wflags = 0;
+            if (SUCCEEDED(ses.proc_amp->GetRange(VideoProcAmp_WhiteBalance, &wmin, &wmax, &wstep, &wdef, &wflags)) &&
+                wmax > wmin) {
+                if (req.wb_mode == 0) {
+                    (void)ses.proc_amp->Set(VideoProcAmp_WhiteBalance, wdef, VideoProcAmp_Flags_Auto);
+                    lim_flags &= static_cast<uint8_t>(~(0x02u | 0x08u));
+                    applied_wb = 5600u;
+                } else {
+                    long target_w = wdef;
+                    const int want_k = (req.wb_mode == 2 && req.wb_kelvin >= 2000) ? req.wb_kelvin : int(applied_wb);
+                    if (wmin >= 1500 && wmax <= 12000) {
+                        if (want_k <= wmin || want_k >= wmax) lim_flags |= 0x02u;
+                        else lim_flags &= static_cast<uint8_t>(~0x02u);
+                        target_w = std::clamp<long>(want_k, wmin, wmax);
+                        if (wstep > 1) target_w = wmin + ((target_w - wmin) / wstep) * wstep;
+                        if (SUCCEEDED(ses.proc_amp->Set(VideoProcAmp_WhiteBalance, target_w, VideoProcAmp_Flags_Manual))) {
+                            applied_wb = static_cast<uint16_t>(std::clamp<long>(target_w, 2200L, 9500L));
+                            lim_flags |= 0x08u;
+                        }
+                    } else {
+                        const double t = std::clamp((double(want_k) - 2800.0) / 4700.0, 0.0, 1.0);
+                        target_w = wmin + static_cast<long>(t * double(wmax - wmin) + 0.5);
+                        if (wstep > 1) target_w = wmin + ((target_w - wmin) / wstep) * wstep;
+                        if (SUCCEEDED(ses.proc_amp->Set(VideoProcAmp_WhiteBalance, target_w, VideoProcAmp_Flags_Manual))) {
+                            applied_wb = static_cast<uint16_t>(std::clamp(want_k, 2800, 7500));
+                            lim_flags |= 0x08u;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3) Optional UVC VideoProcAmp trims (0..1000 permil)
+        if (ses.proc_amp && (caps & 0x10u) != 0u) {
+            auto set_procamp_permil = [&](long prop, int permil) {
+                if (permil < 0 || permil > 1000) return;
+                long pmin = 0, pmax = 0, pstep = 1, pdef = 0, pflags = 0;
+                if (FAILED(ses.proc_amp->GetRange(prop, &pmin, &pmax, &pstep, &pdef, &pflags)) || pmax <= pmin) return;
+                long v = pmin + static_cast<long>((int64_t(pmax - pmin) * permil) / 1000);
+                if (pstep > 1) v = pmin + ((v - pmin) / pstep) * pstep;
+                (void)ses.proc_amp->Set(prop, v, VideoProcAmp_Flags_Manual);
+            };
+            set_procamp_permil(VideoProcAmp_Brightness, req.brightness_permil);
+            set_procamp_permil(VideoProcAmp_Contrast,   req.contrast_permil);
+            set_procamp_permil(VideoProcAmp_Saturation, req.saturation_permil);
+            set_procamp_permil(VideoProcAmp_Gain,       req.gain_permil);
+        }
+
+        std::lock_guard<std::mutex> lk(mu_);
+        if (req.studio_match_role <= 2u) color_tel_.studio_match_role = req.studio_match_role;
+        color_tel_.limit_flags       = lim_flags;
+        color_tel_.applied_ev_x100   = applied_ev;
+        color_tel_.applied_wb_kelvin = applied_wb;
+        if (req.ctrl_seq != 0u) color_tel_.applied_ctrl_seq = req.ctrl_seq;
     }
 
     void flush_optical_controls(IAMCameraControl* ctrl) {
@@ -535,6 +781,7 @@ private:
             }
 
             flush_optical_controls(ses.cam_ctrl);
+            flush_color_controls(ses);
 
             if (!read_in_flight) {
                 const HRESULT hr_req = ses.reader->ReadSample(
@@ -713,8 +960,11 @@ private:
     mutable std::mutex   mu_;
     AsyncReaderCallback* active_cb_       = nullptr;
     std::string          friendly_name_;
-    OpticalControlReq    pending_opt_{};
-    bool                 has_pending_opt_ = false;
+    OpticalControlReq       pending_opt_{};
+    bool                    has_pending_opt_   = false;
+    PhysicalColorControlReq pending_color_{};
+    bool                    has_pending_color_ = false;
+    PhysicalColorTelemetry  color_tel_{};
 };
 
 }  // namespace

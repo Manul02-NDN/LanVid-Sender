@@ -134,12 +134,15 @@ private:
     static void ullc_on_reconfig_cb(const LV_UllcReconfigCmd* cmd, void* ud);
     static void ullc_on_stop_cb(const LV_UllcStopCmd* cmd, void* ud);
     static void ullc_on_cam_ctrl_cb(const LV_UllcCameraCtrlCmd* cmd, void* ud);
+    static void ullc_on_color_ctrl_cb(const LV_UllcCameraColorCtrlCmd* cmd, void* ud);
     static void lvsp_tally_cb(const LV_TallyState* st, void* ud);
 
     int handle_ullc_start(const LV_UllcStartCmd& cmd, LV_UllcStartAck& out_ack);
     void handle_ullc_reconfig(const LV_UllcReconfigCmd& cmd);
     void handle_ullc_stop(const LV_UllcStopCmd& cmd);
     void handle_ullc_cam_ctrl(const LV_UllcCameraCtrlCmd& cmd);
+    void handle_ullc_color_ctrl(const LV_UllcCameraColorCtrlCmd& cmd);
+    LV_UllcPhysColorTelemetry build_lvsp_phys_color_telemetry() const;
 
     const int slot_index_ = 0;
 
@@ -187,7 +190,8 @@ private:
     std::atomic<bool>    frame_mirror_{false};
 
     // ULLC-HE v12.2 Auto-Discovery Server + Live GPU/CPU Transmitter + Companion Audio Sender
-    LvUllcCamServerHandle* ullc_srv_       = nullptr;
+    LvUllcCamServerHandle*              ullc_srv_        = nullptr;
+    std::atomic<LvUllcCamServerHandle*> active_ullc_srv_{nullptr};
 #if defined(LVS_HAS_ULLC_TX)
     std::unique_ptr<ullc::UllcDesktopLiveTransmitter> ullc_tx_;
 #endif

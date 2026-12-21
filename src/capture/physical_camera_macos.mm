@@ -128,11 +128,30 @@ public:
     bool is_reconnecting() const noexcept override { return false; }
     std::string friendly_name() const override { return friendly_name_.empty() ? device_id_ : friendly_name_; }
 
+    void apply_color_control(const PhysicalColorControlReq& req) override {
+        std::lock_guard<std::mutex> lk(color_mu_);
+        if (req.reset_auto) {
+            color_tel_.studio_match_role = 0u;
+        } else if (req.studio_match_role <= 2u) {
+            color_tel_.studio_match_role = req.studio_match_role;
+        }
+        if (req.ctrl_seq != 0u) {
+            color_tel_.applied_ctrl_seq = req.ctrl_seq;
+        }
+    }
+
+    PhysicalColorTelemetry query_color_telemetry() const override {
+        std::lock_guard<std::mutex> lk(color_mu_);
+        return color_tel_;
+    }
+
 private:
     std::string           device_id_;
     int                   slot_index_ = 0;
     std::string           friendly_name_;
     std::atomic<bool>     running_{false};
+    mutable std::mutex    color_mu_;
+    PhysicalColorTelemetry color_tel_{}; // phys_caps_mask = 0x80 (REPORTED, 0 HW caps -> 100% GPU match on macOS UVC/HDMI!)
     AVCaptureSession*     session_  = nil;
     LvsAvfSampleDelegate* delegate_ = nil;
     dispatch_queue_t      queue_    = nil;

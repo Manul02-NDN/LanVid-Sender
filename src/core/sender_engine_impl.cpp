@@ -368,19 +368,25 @@ void SenderSlotCoordinator::publish_locked() {
     std::shared_ptr<IAudioInputBackend>     audio = audio_backend_;
     const uint16_t port = ullc_srv_ ? lv_ullc_cam_server_port(ullc_srv_) : 0u;
 
-    std::lock_guard<std::mutex> lk(status_mu_);
-    pub_.enabled            = cfg_.enabled;
-    pub_.transmitting       = transmitting_ ? 1u : 0u;
-    pub_.protocol_mode      = cfg_.protocol_mode;
-    pub_.source_unavailable = source_unavailable_;
-    pub_.stream_id          = stream_id_;
-    pub_.bound_lvsp_port    = port;
-    pub_.encode_width       = cfg_.width;
-    pub_.encode_height      = cfg_.height;
-    pub_.camera_uuid        = camera_uuid_;
-    pub_.camera_name        = cfg_.camera_name;
-    pub_.cam                = std::move(cam);
-    pub_.audio              = std::move(audio);
+    {
+        std::lock_guard<std::mutex> lk(status_mu_);
+        pub_.enabled            = cfg_.enabled;
+        pub_.transmitting       = transmitting_ ? 1u : 0u;
+        pub_.protocol_mode      = cfg_.protocol_mode;
+        pub_.source_unavailable = source_unavailable_;
+        pub_.stream_id          = stream_id_;
+        pub_.bound_lvsp_port    = port;
+        pub_.encode_width       = cfg_.width;
+        pub_.encode_height      = cfg_.height;
+        pub_.camera_uuid        = camera_uuid_;
+        pub_.camera_name        = cfg_.camera_name;
+        pub_.cam                = std::move(cam);
+        pub_.audio              = std::move(audio);
+    }
+    if (ullc_srv_) {
+        const LV_UllcPhysColorTelemetry ctel = build_lvsp_phys_color_telemetry();
+        (void)lv_ullc_cam_server_update_phys_color_state(ullc_srv_, &ctel, 0);
+    }
 }
 
 void SenderSlotCoordinator::start_camera_locked() {
@@ -484,6 +490,7 @@ void SenderSlotCoordinator::apply_live_name_locked(const LvsSlotConfig& old_cfg)
 #endif
         // Refresh standby LAN discovery & LVSP responder name without dropping an active TCP control session.
         if (!stream_active && ullc_srv_) {
+            active_ullc_srv_.store(nullptr, std::memory_order_release);
             LvUllcCamServerHandle* old_srv = ullc_srv_;
             ullc_srv_ = nullptr;
             lv_ullc_cam_server_destroy(old_srv);
@@ -509,6 +516,7 @@ void SenderSlotCoordinator::stop_tx_locked() {
     transmitting_ = false;
     // Destroying the control server joins its handler thread, which may be inside
     // `handle_ullc_start` waiting for `tx_data_mu_`: never hold `tx_data_mu_` here.
+    active_ullc_srv_.store(nullptr, std::memory_order_release);
     LvUllcCamServerHandle* srv_to_close = ullc_srv_;
     ullc_srv_ = nullptr;
     if (srv_to_close) {
@@ -645,6 +653,13 @@ void SenderSlotCoordinator::start_ullc_standby_server_locked() {
             ullc_srv_,
             &SenderSlotCoordinator::ullc_on_cam_ctrl_cb,
             this);
+        lv_ullc_cam_server_set_color_ctrl_callback(
+            ullc_srv_,
+            &SenderSlotCoordinator::ullc_on_color_ctrl_cb,
+            this);
+        const LV_UllcPhysColorTelemetry init_ct = build_lvsp_phys_color_telemetry();
+        (void)lv_ullc_cam_server_update_phys_color_state(ullc_srv_, &init_ct, 0);
+        active_ullc_srv_.store(ullc_srv_, std::memory_order_release);
     }
 }
 
@@ -660,6 +675,9 @@ void SenderSlotCoordinator::ullc_on_stop_cb(const LV_UllcStopCmd* cmd, void* ud)
 }
 void SenderSlotCoordinator::ullc_on_cam_ctrl_cb(const LV_UllcCameraCtrlCmd* cmd, void* ud) {
     if (cmd && ud) static_cast<SenderSlotCoordinator*>(ud)->handle_ullc_cam_ctrl(*cmd);
+}
+void SenderSlotCoordinator::ullc_on_color_ctrl_cb(const LV_UllcCameraColorCtrlCmd* cmd, void* ud) {
+    if (cmd && ud) static_cast<SenderSlotCoordinator*>(ud)->handle_ullc_color_ctrl(*cmd);
 }
 void SenderSlotCoordinator::lvsp_tally_cb(const LV_TallyState* st, void* ud) {
     if (!st || !ud) return;
@@ -852,6 +870,66 @@ void SenderSlotCoordinator::handle_ullc_cam_ctrl(const LV_UllcCameraCtrlCmd& cmd
     }
 }
 
+LV_UllcPhysColorTelemetry SenderSlotCoordinator::build_lvsp_phys_color_telemetry() const {
+    LV_UllcPhysColorTelemetry out{};
+    lv_ullc_phys_color_telemetry_init(&out);
+    out.stream_id        = live_config().stream_id;
+    out.phys_caps_mask   = LV_CAM_PHYS_CAP_REPORTED; // 0x80 default until/if hardware camera reports UVC caps
+    std::shared_ptr<IPhysicalCameraBackend> cam;
+    {
+        std::lock_guard<std::mutex> slk(status_mu_);
+        cam = pub_.cam;
+    }
+    if (cam) {
+        const PhysicalColorTelemetry pt = cam->query_color_telemetry();
+        out.phys_caps_mask    = pt.phys_caps_mask;
+        out.limit_flags       = pt.limit_flags;
+        out.studio_match_role = pt.studio_match_role;
+        out.antibanding_50hz  = pt.antibanding_50hz;
+        out.applied_ev_x100   = pt.applied_ev_x100;
+        out.applied_wb_kelvin = pt.applied_wb_kelvin;
+        out.applied_wb_tint   = pt.applied_wb_tint;
+        out.min_ev_x100       = pt.min_ev_x100;
+        out.max_ev_x100       = pt.max_ev_x100;
+        out.applied_ctrl_seq  = pt.applied_ctrl_seq;
+    }
+    out.updated_ms = static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    return out;
+}
+
+void SenderSlotCoordinator::handle_ullc_color_ctrl(const LV_UllcCameraColorCtrlCmd& cmd) {
+    PhysicalColorControlReq req{};
+    req.reset_auto          = (cmd.flags & LV_ULLC_COLOR_FLAG_RESET_AUTO) != 0u;
+    req.keep_antibanding_50 = (cmd.flags & LV_ULLC_COLOR_FLAG_ANTIBANDING_50HZ) != 0u;
+    req.studio_match_role   = cmd.studio_match_role;
+    req.ae_lock             = (cmd.ae_lock == LV_ULLC_CAM_AE_UNCHANGED) ? -1 : int(cmd.ae_lock);
+    req.ev_x100             = (cmd.ev_x100 == LV_ULLC_COLOR_EV_UNCHANGED) ? -32768 : int(cmd.ev_x100);
+    req.wb_mode             = (cmd.wb_mode == LV_ULLC_WB_UNCHANGED) ? -1 : int(cmd.wb_mode);
+    req.wb_kelvin           = int(cmd.wb_kelvin);
+    req.wb_tint             = (cmd.wb_tint == LV_ULLC_COLOR_TINT_UNCHANGED) ? -32768 : int(cmd.wb_tint);
+    req.brightness_permil   = int(cmd.uvc_brightness_permil);
+    req.contrast_permil     = int(cmd.uvc_contrast_permil);
+    req.saturation_permil   = int(cmd.uvc_saturation_permil);
+    req.gain_permil         = int(cmd.uvc_gain_permil);
+    req.ctrl_seq            = cmd.ctrl_seq;
+
+    std::shared_ptr<IPhysicalCameraBackend> cam;
+    {
+        std::lock_guard<std::mutex> slk(status_mu_);
+        cam = pub_.cam;
+    }
+    if (cam) {
+        cam->apply_color_control(req);
+    }
+
+    if (LvUllcCamServerHandle* s = active_ullc_srv_.load(std::memory_order_acquire)) {
+        const LV_UllcPhysColorTelemetry tel = build_lvsp_phys_color_telemetry();
+        (void)lv_ullc_cam_server_update_phys_color_state(s, &tel, 0);
+    }
+}
+
 void SenderSlotCoordinator::on_captured_video_frame(const yuv::PlanarI420Frame& raw_frame,
                                                     uint64_t ts_ns,
                                                     const char* fmt_label,
@@ -1020,6 +1098,8 @@ void SenderSlotCoordinator::tick_maintenance(uint64_t now_ms) {
     if (!lk.owns_lock()) return;
     last_epoch_broadcast_ms_ = now_ms;
     if (ullc_srv_) {
+        const LV_UllcPhysColorTelemetry ctel = build_lvsp_phys_color_telemetry();
+        (void)lv_ullc_cam_server_update_phys_color_state(ullc_srv_, &ctel, 0);
         lv_ullc_cam_server_update_state(ullc_srv_, ullc_tally, has_ullc_ep ? &ep : nullptr);
         if (has_ullc_ep) {
             (void)lv_ullc_cam_server_broadcast_epoch_info(ullc_srv_, &ep);

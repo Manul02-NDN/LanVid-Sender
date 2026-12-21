@@ -82,6 +82,23 @@ public:
     bool is_reconnecting() const noexcept override { return false; }
     std::string friendly_name() const override { return "SMPTE HD Color Bars (Test Signal)"; }
 
+    void apply_color_control(const PhysicalColorControlReq& req) override {
+        std::lock_guard<std::mutex> lk(color_mu_);
+        if (req.reset_auto) {
+            color_tel_.studio_match_role = 0u;
+        } else if (req.studio_match_role <= 2u) {
+            color_tel_.studio_match_role = req.studio_match_role;
+        }
+        if (req.ctrl_seq != 0u) {
+            color_tel_.applied_ctrl_seq = req.ctrl_seq;
+        }
+    }
+
+    PhysicalColorTelemetry query_color_telemetry() const override {
+        std::lock_guard<std::mutex> lk(color_mu_);
+        return color_tel_;
+    }
+
 private:
     int                     slot_index_ = 0;
     int                     width_      = 1920;
@@ -89,6 +106,8 @@ private:
     int                     fps_        = 60;
     std::atomic<bool>       running_{false};
     std::mutex              stop_mu_;
+    mutable std::mutex      color_mu_;
+    PhysicalColorTelemetry  color_tel_{}; // phys_caps_mask = 0x80 (REPORTED, 0 HW caps -> 100% GPU match!)
     std::condition_variable stop_cv_;
     CapturedI420Callback    cb_;
     std::thread             worker_;
