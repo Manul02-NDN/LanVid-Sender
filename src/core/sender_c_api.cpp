@@ -30,11 +30,12 @@ void lvs_default_slot_config(int slot_index, LvsSlotConfig* out_cfg) {
     out_cfg->lvsp_codec          = LVS_CODEC_DCT;
     std::snprintf(out_cfg->camera_name, sizeof(out_cfg->camera_name), "Cam %d", idx + 1);
     std::snprintf(out_cfg->audio_device_id, sizeof(out_cfg->audio_device_id), "auto");
-    out_cfg->width               = 1920;
-    out_cfg->height              = 1080;
-    out_cfg->fps                 = 60;
-    out_cfg->on_air_kbps         = 35000u;
-    out_cfg->preview_kbps        = 12000u;
+    const bool eco               = lvs::detect_weak_hardware();
+    out_cfg->width               = eco ? 1280 : 1920;
+    out_cfg->height              = eco ? 720 : 1080;
+    out_cfg->fps                 = eco ? 30 : 60;
+    out_cfg->on_air_kbps         = eco ? 15000u : 35000u;
+    out_cfg->preview_kbps        = eco ? 6000u : 12000u;
     out_cfg->auto_tally_bitrate  = 1u;
     out_cfg->gpu_device_index    = -1; // Auto Multi-GPU Balance
     out_cfg->rotation_deg        = 0;

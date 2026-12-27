@@ -319,6 +319,31 @@ private:
 
             std::vector<int16_t> accum;
             accum.reserve(2048);
+            uint64_t accum_head_ts_ns = 0ULL;
+            LARGE_INTEGER qpc_freq_li{};
+            ::QueryPerformanceFrequency(&qpc_freq_li);
+            const uint64_t qpc_freq = (qpc_freq_li.QuadPart > 0) ? static_cast<uint64_t>(qpc_freq_li.QuadPart) : 10'000'000ULL;
+
+            auto qpc_pos_to_mono_ns = [&](UINT64 qpc_pos_100ns) noexcept -> uint64_t {
+                const uint64_t pre_mono_ns = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count());
+                if (qpc_pos_100ns == 0ULL) return pre_mono_ns;
+                LARGE_INTEGER qpc_now_li{};
+                ::QueryPerformanceCounter(&qpc_now_li);
+                const uint64_t q     = (qpc_now_li.QuadPart > 0) ? static_cast<uint64_t>(qpc_now_li.QuadPart) : 0ULL;
+                const uint64_t q_sec = q / qpc_freq;
+                const uint64_t q_rem = q % qpc_freq;
+                const uint64_t qpc_now_ns = q_sec * 1'000'000'000ULL + (q_rem * 1'000'000'000ULL) / qpc_freq;
+                const uint64_t buf_qpc_ns = static_cast<uint64_t>(qpc_pos_100ns) * 100ULL;
+                const int64_t  delta_ns   = static_cast<int64_t>(qpc_now_ns) - static_cast<int64_t>(buf_qpc_ns);
+                if (delta_ns >= -500'000'000LL && delta_ns <= 500'000'000LL) {
+                    const int64_t adj = static_cast<int64_t>(pre_mono_ns) - delta_ns;
+                    if (adj > 0LL) return static_cast<uint64_t>(adj);
+                }
+                return pre_mono_ns;
+            };
+
             bool invalidated = false;
             const bool started = SUCCEEDED(client->Start());
             if (started) {
@@ -342,15 +367,21 @@ private:
                         BYTE* data     = nullptr;
                         UINT32 nframes = 0;
                         DWORD bflags   = 0;
-                        const HRESULT hr_buf = cap->GetBuffer(&data, &nframes, &bflags, nullptr, nullptr);
+                        UINT64 qpc_pos = 0;
+                        const HRESULT hr_buf = cap->GetBuffer(&data, &nframes, &bflags, nullptr, &qpc_pos);
                         if (FAILED(hr_buf)) {
                             invalidated = (hr_buf == AUDCLNT_E_DEVICE_INVALIDATED ||
                                            hr_buf == AUDCLNT_E_SERVICE_NOT_RUNNING);
                             break;
                         }
 
+                        // Resolve hardware WASAPI QPC capture timestamp BEFORE buffer copy & DSP scaling
+                        const uint64_t pkt_ts_ns = qpc_pos_to_mono_ns(qpc_pos);
                         if (nframes > 0 && nframes <= 48000u) {
                             const size_t old_sz = accum.size();
+                            if (old_sz == 0u) {
+                                accum_head_ts_ns = pkt_ts_ns;
+                            }
                             accum.resize(old_sz + size_t(nframes) * 2u);
                             if ((bflags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data) {
                                 std::memset(accum.data() + old_sz, 0, size_t(nframes) * 4u);
@@ -365,10 +396,9 @@ private:
                             const bool  muted = muted_.load(std::memory_order_relaxed);
                             const float lin   = std::pow(10.0f, g_db / 20.0f);
                             measure_and_scale_pcm16(accum.data(), 480, lin, muted, peak_db_, rms_db_);
-                            const uint32_t ts_us = static_cast<uint32_t>(
-                                std::chrono::duration_cast<std::chrono::microseconds>(
-                                    std::chrono::steady_clock::now().time_since_epoch()).count() & 0xFFFFFFFFull);
+                            const uint32_t ts_us = static_cast<uint32_t>((accum_head_ts_ns / 1000ULL) & 0xFFFFFFFFULL);
                             if (cb_) cb_(accum.data(), 480, ts_us);
+                            accum_head_ts_ns += 10'000'000ULL;  // 480 frames @ 48 kHz = 10.0 ms
                             accum.erase(accum.begin(), accum.begin() + 480 * 2);
                         }
                     }

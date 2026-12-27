@@ -200,9 +200,17 @@ private:
                 if (::ioctl(fd, VIDIOC_DQBUF, &vb) < 0) break;
 
                 const auto* raw = static_cast<const uint8_t*>(bufs[vb.index].ptr);
-                const uint64_t ts_ns = static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now().time_since_epoch()).count());
+                // Hardware capture PTS from V4L2 monotonic buffer timestamp BEFORE CPU YUV conversion
+                uint64_t ts_ns = 0ULL;
+                if ((vb.flags & V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC) != 0u &&
+                    (vb.timestamp.tv_sec > 0 || vb.timestamp.tv_usec > 0)) {
+                    ts_ns = static_cast<uint64_t>(vb.timestamp.tv_sec) * 1'000'000'000ULL +
+                            static_cast<uint64_t>(vb.timestamp.tv_usec) * 1'000ULL;
+                } else {
+                    ts_ns = static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count());
+                }
                 if (pixfmt == V4L2_PIX_FMT_NV12) {
                     const int st = bpl > 0 ? bpl : act_w;
                     yuv::nv12_to_i420(raw, st, raw + size_t(st) * size_t(act_h), st, act_w, act_h, frame);

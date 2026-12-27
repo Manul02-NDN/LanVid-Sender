@@ -10,7 +10,82 @@
 #include <cstring>
 #include <vector>
 
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+#  define LVS_YUV_ARCH_X86 1
+#  include <immintrin.h>
+#  if defined(_MSC_VER)
+#    include <intrin.h>
+#  elif defined(__GNUC__) || defined(__clang__)
+#    include <cpuid.h>
+#  endif
+#else
+#  define LVS_YUV_ARCH_X86 0
+#endif
+
+#if defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64)
+#  define LVS_YUV_ARCH_NEON 1
+#  include <arm_neon.h>
+#else
+#  define LVS_YUV_ARCH_NEON 0
+#endif
+
+#if LVS_YUV_ARCH_X86 && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#  define LVS_YUV_AVX2_TARGET __attribute__((target("avx2")))
+#else
+#  define LVS_YUV_AVX2_TARGET
+#endif
+
 namespace lvs::yuv {
+
+namespace simd {
+
+#if LVS_YUV_ARCH_X86
+inline bool cpu_has_avx2() noexcept {
+    static const bool supported = []() noexcept -> bool {
+#  if defined(_MSC_VER)
+        int info[4]{};
+        __cpuid(info, 0);
+        if (info[0] < 7) return false;
+        int info1[4]{};
+        __cpuid(info1, 1);
+        // Check OSXSAVE (bit 27) and AVX (bit 28)
+        if ((info1[2] & ((1 << 27) | (1 << 28))) != ((1 << 27) | (1 << 28))) return false;
+        const unsigned long long xcr0 = _xgetbv(0);
+        if ((xcr0 & 0x6ULL) != 0x6ULL) return false;
+        int info7[4]{};
+        __cpuidex(info7, 7, 0);
+        return (info7[1] & (1 << 5)) != 0;
+#  elif defined(__GNUC__) || defined(__clang__)
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (__get_cpuid_max(0, nullptr) < 7) return false;
+        if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return false;
+        if ((ecx & ((1u << 27) | (1u << 28))) != ((1u << 27) | (1u << 28))) return false;
+        unsigned int xcr0_lo = 0, xcr0_hi = 0;
+        __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+        if ((xcr0_lo & 0x6u) != 0x6u) return false;
+        if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return false;
+        return (ebx & (1u << 5)) != 0;
+#  else
+        return false;
+#  endif
+    }();
+    return supported;
+}
+#else
+inline bool cpu_has_avx2() noexcept { return false; }
+#endif
+
+inline const char* active_simd_backend_name() noexcept {
+#if LVS_YUV_ARCH_X86
+    return cpu_has_avx2() ? "AVX2" : "SSE2";
+#elif LVS_YUV_ARCH_NEON
+    return "NEON";
+#else
+    return "SCALAR";
+#endif
+}
+
+}  // namespace simd
 
 struct PlanarI420Frame {
     int                  width  = 0;
@@ -57,10 +132,11 @@ inline void ycbcr_to_bgra_bt709(int y, int cb, int cr, uint8_t* dst_bgra) noexce
     dst_bgra[3] = 255u;
 }
 
-// Fast NV12 -> Planar I420
-inline void nv12_to_i420(const uint8_t* src_y, int y_stride,
-                         const uint8_t* src_uv, int uv_stride,
-                         int w, int h, PlanarI420Frame& out) {
+// ---- Scalar reference implementations (also used for tail handling & SIMD parity verification) ----
+
+inline void nv12_to_i420_scalar(const uint8_t* src_y, int y_stride,
+                                const uint8_t* src_uv, int uv_stride,
+                                int w, int h, PlanarI420Frame& out) {
     w &= ~1;
     h &= ~1;
     out.resize(w, h);
@@ -82,9 +158,8 @@ inline void nv12_to_i420(const uint8_t* src_y, int y_stride,
     }
 }
 
-// Fast YUY2 (Y0 U0 Y1 V0 packed 4:2:2) -> Planar I420 (2-row vertical chroma average)
-inline void yuy2_to_i420(const uint8_t* src, int src_stride,
-                         int w, int h, PlanarI420Frame& out) {
+inline void yuy2_to_i420_scalar(const uint8_t* src, int src_stride,
+                                int w, int h, PlanarI420Frame& out) {
     w &= ~1;
     h &= ~1;
     out.resize(w, h);
@@ -109,9 +184,8 @@ inline void yuy2_to_i420(const uint8_t* src, int src_stride,
     }
 }
 
-// BGRA8888 / RGB32 (supports positive bottom-up or top-down stride) -> Planar I420
-inline void bgra_to_i420(const uint8_t* src, int src_stride, bool bottom_up,
-                         int w, int h, PlanarI420Frame& out) {
+inline void bgra_to_i420_scalar(const uint8_t* src, int src_stride, bool bottom_up,
+                                int w, int h, PlanarI420Frame& out) {
     w &= ~1;
     h &= ~1;
     out.resize(w, h);
@@ -149,10 +223,9 @@ inline void bgra_to_i420(const uint8_t* src, int src_stride, bool bottom_up,
     }
 }
 
-// Planar I420 -> BGRA8888 (for local 3x3 preview mailbox; supports optional downscale for low-CPU preview!)
-inline void i420_to_bgra_preview(const PlanarI420Frame& in,
-                                 int dst_w, int dst_h,
-                                 uint8_t* dst_bgra, int dst_stride) {
+inline void i420_to_bgra_preview_scalar(const PlanarI420Frame& in,
+                                        int dst_w, int dst_h,
+                                        uint8_t* dst_bgra, int dst_stride) {
     if (in.width <= 0 || in.height <= 0 || dst_w <= 0 || dst_h <= 0 || !dst_bgra) return;
     const int sw  = in.width;
     const int sh  = in.height;
@@ -182,6 +255,707 @@ inline void i420_to_bgra_preview(const PlanarI420Frame& in,
             ycbcr_to_bgra_bt709(sy[sx_idx], su[sx_idx >> 1], sv[sx_idx >> 1], out + size_t(x) * 4u);
         }
     }
+}
+
+namespace simd_detail {
+
+#if LVS_YUV_ARCH_X86
+
+LVS_YUV_AVX2_TARGET inline void nv12_uv_row_avx2(const uint8_t* uv, uint8_t* du, uint8_t* dv, int cw) noexcept {
+    const __m256i shuf = _mm256_setr_epi8(
+        0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15,
+        0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+    int c = 0;
+    for (; c + 16 <= cw; c += 16) {
+        const __m256i raw  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(uv + size_t(c) * 2u));
+        const __m256i sep  = _mm256_shuffle_epi8(raw, shuf);
+        const __m256i perm = _mm256_permute4x64_epi64(sep, 0xD8);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(du + c), _mm256_castsi256_si128(perm));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dv + c), _mm256_extracti128_si256(perm, 1));
+    }
+    for (; c < cw; ++c) {
+        du[c] = uv[c * 2 + 0];
+        dv[c] = uv[c * 2 + 1];
+    }
+}
+
+inline void nv12_uv_row_sse2(const uint8_t* uv, uint8_t* du, uint8_t* dv, int cw) noexcept {
+    const __m128i mask_lo = _mm_set1_epi16(0x00FF);
+    int c = 0;
+    for (; c + 16 <= cw; c += 16) {
+        const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(uv + size_t(c) * 2u));
+        const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(uv + size_t(c) * 2u + 16u));
+        const __m128i uo = _mm_packus_epi16(_mm_and_si128(v0, mask_lo), _mm_and_si128(v1, mask_lo));
+        const __m128i vo = _mm_packus_epi16(_mm_srli_epi16(v0, 8), _mm_srli_epi16(v1, 8));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(du + c), uo);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dv + c), vo);
+    }
+    for (; c < cw; ++c) {
+        du[c] = uv[c * 2 + 0];
+        dv[c] = uv[c * 2 + 1];
+    }
+}
+
+LVS_YUV_AVX2_TARGET inline void yuy2_pair_rows_avx2(const uint8_t* s0, const uint8_t* s1,
+                                                    uint8_t* dy0, uint8_t* dy1,
+                                                    uint8_t* du, uint8_t* dv, int cw) noexcept {
+    const __m256i shuf_y = _mm256_setr_epi8(
+        0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1,
+        0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1);
+    const __m256i shuf_uv = _mm256_setr_epi8(
+        1, 5, 9, 13, 3, 7, 11, 15, -1, -1, -1, -1, -1, -1, -1, -1,
+        1, 5, 9, 13, 3, 7, 11, 15, -1, -1, -1, -1, -1, -1, -1, -1);
+    int cx = 0;
+    for (; cx + 8 <= cw; cx += 8) {
+        const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s0 + size_t(cx) * 4u));
+        const __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + size_t(cx) * 4u));
+        const __m256i y0 = _mm256_permute4x64_epi64(_mm256_shuffle_epi8(r0, shuf_y), 0xD8);
+        const __m256i y1 = _mm256_permute4x64_epi64(_mm256_shuffle_epi8(r1, shuf_y), 0xD8);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dy0 + size_t(cx) * 2u), _mm256_castsi256_si128(y0));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dy1 + size_t(cx) * 2u), _mm256_castsi256_si128(y1));
+
+        const __m256i avg   = _mm256_avg_epu8(r0, r1);
+        const __m256i uv_s  = _mm256_shuffle_epi8(avg, shuf_uv);
+        const __m128i uv_lo = _mm256_castsi256_si128(uv_s);
+        const __m128i uv_hi = _mm256_extracti128_si256(uv_s, 1);
+        const __m128i uv_pk = _mm_unpacklo_epi32(uv_lo, uv_hi);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(du + cx), uv_pk);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(dv + cx), _mm_srli_si128(uv_pk, 8));
+    }
+    for (; cx < cw; ++cx) {
+        dy0[cx * 2 + 0] = s0[cx * 4 + 0];
+        dy0[cx * 2 + 1] = s0[cx * 4 + 2];
+        dy1[cx * 2 + 0] = s1[cx * 4 + 0];
+        dy1[cx * 2 + 1] = s1[cx * 4 + 2];
+        du[cx] = static_cast<uint8_t>((int(s0[cx * 4 + 1]) + int(s1[cx * 4 + 1]) + 1) >> 1);
+        dv[cx] = static_cast<uint8_t>((int(s0[cx * 4 + 3]) + int(s1[cx * 4 + 3]) + 1) >> 1);
+    }
+}
+
+inline void yuy2_pair_rows_sse2(const uint8_t* s0, const uint8_t* s1,
+                                uint8_t* dy0, uint8_t* dy1,
+                                uint8_t* du, uint8_t* dv, int cw) noexcept {
+    const __m128i mask_lo = _mm_set1_epi16(0x00FF);
+    int cx = 0;
+    for (; cx + 8 <= cw; cx += 8) {
+        const __m128i a0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s0 + size_t(cx) * 4u));
+        const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s0 + size_t(cx) * 4u + 16u));
+        const __m128i a1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s1 + size_t(cx) * 4u));
+        const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s1 + size_t(cx) * 4u + 16u));
+
+        const __m128i y0 = _mm_packus_epi16(_mm_and_si128(a0, mask_lo), _mm_and_si128(b0, mask_lo));
+        const __m128i y1 = _mm_packus_epi16(_mm_and_si128(a1, mask_lo), _mm_and_si128(b1, mask_lo));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dy0 + size_t(cx) * 2u), y0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dy1 + size_t(cx) * 2u), y1);
+
+        const __m128i av0 = _mm_srli_epi16(_mm_avg_epu8(a0, a1), 8);
+        const __m128i av1 = _mm_srli_epi16(_mm_avg_epu8(b0, b1), 8);
+        const __m128i uv  = _mm_packus_epi16(av0, av1);  // U0 V0 U1 V1 ... U7 V7
+        const __m128i uo  = _mm_packus_epi16(_mm_and_si128(uv, mask_lo), _mm_setzero_si128());
+        const __m128i vo  = _mm_packus_epi16(_mm_srli_epi16(uv, 8), _mm_setzero_si128());
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(du + cx), uo);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(dv + cx), vo);
+    }
+    for (; cx < cw; ++cx) {
+        dy0[cx * 2 + 0] = s0[cx * 4 + 0];
+        dy0[cx * 2 + 1] = s0[cx * 4 + 2];
+        dy1[cx * 2 + 0] = s1[cx * 4 + 0];
+        dy1[cx * 2 + 1] = s1[cx * 4 + 2];
+        du[cx] = static_cast<uint8_t>((int(s0[cx * 4 + 1]) + int(s1[cx * 4 + 1]) + 1) >> 1);
+        dv[cx] = static_cast<uint8_t>((int(s0[cx * 4 + 3]) + int(s1[cx * 4 + 3]) + 1) >> 1);
+    }
+}
+
+LVS_YUV_AVX2_TARGET inline void bgra_pair_rows_avx2(const uint8_t* r0, const uint8_t* r1,
+                                                    uint8_t* dy0, uint8_t* dy1,
+                                                    uint8_t* du, uint8_t* dv, int cw) noexcept {
+    const __m256i shuf_bgr = _mm256_setr_epi8(
+        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, -1, -1, -1, -1,
+        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, -1, -1, -1, -1);
+    const __m128i c47  = _mm_set1_epi16(47);
+    const __m128i c157 = _mm_set1_epi16(157);
+    const __m128i c16  = _mm_set1_epi16(16);
+    const __m128i c128 = _mm_set1_epi16(128);
+    const __m128i c2   = _mm_set1_epi16(2);
+    const __m128i cu_r = _mm_set1_epi16(-26);
+    const __m128i cu_g = _mm_set1_epi16(-87);
+    const __m128i cu_b = _mm_set1_epi16(112);
+    const __m128i cv_r = _mm_set1_epi16(112);
+    const __m128i cv_g = _mm_set1_epi16(-102);
+    const __m128i cv_b = _mm_set1_epi16(-10);
+
+    auto load_8_bgr = [&](const uint8_t* row, __m128i& b16, __m128i& g16, __m128i& r16) noexcept {
+        const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row));
+        const __m256i sep = _mm256_shuffle_epi8(raw, shuf_bgr);
+        const __m128i lo  = _mm256_castsi256_si128(sep);
+        const __m128i hi  = _mm256_extracti128_si256(sep, 1);
+        const __m128i bg  = _mm_unpacklo_epi32(lo, hi);  // B0..B7, G0..G7
+        const __m128i ra  = _mm_unpackhi_epi32(lo, hi);  // R0..R7, 0..0
+        b16 = _mm_cvtepu8_epi16(bg);
+        g16 = _mm_cvtepu8_epi16(_mm_srli_si128(bg, 8));
+        r16 = _mm_cvtepu8_epi16(ra);
+    };
+
+    int cx = 0;
+    for (; cx + 4 <= cw; cx += 4) {
+        __m128i b0, g0, r0v, b1, g1, r1v;
+        load_8_bgr(r0 + size_t(cx) * 8u, b0, g0, r0v);
+        load_8_bgr(r1 + size_t(cx) * 8u, b1, g1, r1v);
+
+        const __m128i y0_16 = _mm_add_epi16(
+            _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(r0v, c47),
+                                                       _mm_mullo_epi16(g0, c157)),
+                                         _mm_add_epi16(_mm_mullo_epi16(b0, c16), c128)),
+                           8),
+            c16);
+        const __m128i y1_16 = _mm_add_epi16(
+            _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(r1v, c47),
+                                                       _mm_mullo_epi16(g1, c157)),
+                                         _mm_add_epi16(_mm_mullo_epi16(b1, c16), c128)),
+                           8),
+            c16);
+
+        const __m128i y0_8 = _mm_packus_epi16(y0_16, y0_16);
+        const __m128i y1_8 = _mm_packus_epi16(y1_16, y1_16);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(dy0 + size_t(cx) * 2u), y0_8);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(dy1 + size_t(cx) * 2u), y1_8);
+
+        // 2x2 chroma box average: (p00 + p01 + p10 + p11 + 2) >> 2
+        const __m128i bv = _mm_add_epi16(b0, b1);
+        const __m128i gv = _mm_add_epi16(g0, g1);
+        const __m128i rv = _mm_add_epi16(r0v, r1v);
+        const __m128i mb = _mm_srli_epi16(_mm_add_epi16(_mm_hadd_epi16(bv, bv), c2), 2);
+        const __m128i mg = _mm_srli_epi16(_mm_add_epi16(_mm_hadd_epi16(gv, gv), c2), 2);
+        const __m128i mr = _mm_srli_epi16(_mm_add_epi16(_mm_hadd_epi16(rv, rv), c2), 2);
+
+        const __m128i u16 = _mm_add_epi16(
+            _mm_srai_epi16(_mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(mr, cu_r),
+                                                       _mm_mullo_epi16(mg, cu_g)),
+                                         _mm_add_epi16(_mm_mullo_epi16(mb, cu_b), c128)),
+                           8),
+            c128);
+        const __m128i v16 = _mm_add_epi16(
+            _mm_srai_epi16(_mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(mr, cv_r),
+                                                       _mm_mullo_epi16(mg, cv_g)),
+                                         _mm_add_epi16(_mm_mullo_epi16(mb, cv_b), c128)),
+                           8),
+            c128);
+
+        const uint32_t u4 = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(u16, u16)));
+        const uint32_t v4 = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(v16, v16)));
+        std::memcpy(du + cx, &u4, 4u);
+        std::memcpy(dv + cx, &v4, 4u);
+    }
+    for (; cx < cw; ++cx) {
+        const uint8_t* p00 = r0 + size_t(cx * 2 + 0) * 4u;
+        const uint8_t* p01 = r0 + size_t(cx * 2 + 1) * 4u;
+        const uint8_t* p10 = r1 + size_t(cx * 2 + 0) * 4u;
+        const uint8_t* p11 = r1 + size_t(cx * 2 + 1) * 4u;
+
+        dy0[cx * 2 + 0] = clamp_u8(((47 * p00[2] + 157 * p00[1] + 16 * p00[0] + 128) >> 8) + 16);
+        dy0[cx * 2 + 1] = clamp_u8(((47 * p01[2] + 157 * p01[1] + 16 * p01[0] + 128) >> 8) + 16);
+        dy1[cx * 2 + 0] = clamp_u8(((47 * p10[2] + 157 * p10[1] + 16 * p10[0] + 128) >> 8) + 16);
+        dy1[cx * 2 + 1] = clamp_u8(((47 * p11[2] + 157 * p11[1] + 16 * p11[0] + 128) >> 8) + 16);
+
+        const int mr = (int(p00[2]) + int(p01[2]) + int(p10[2]) + int(p11[2]) + 2) >> 2;
+        const int mg = (int(p00[1]) + int(p01[1]) + int(p10[1]) + int(p11[1]) + 2) >> 2;
+        const int mb = (int(p00[0]) + int(p01[0]) + int(p10[0]) + int(p11[0]) + 2) >> 2;
+        du[cx] = clamp_u8(((-26 * mr - 87 * mg + 112 * mb + 128) >> 8) + 128);
+        dv[cx] = clamp_u8(((112 * mr - 102 * mg - 10 * mb + 128) >> 8) + 128);
+    }
+}
+
+LVS_YUV_AVX2_TARGET inline void i420_row_to_bgra_avx2_1to1(const uint8_t* sy, const uint8_t* su,
+                                                           const uint8_t* sv, uint8_t* out, int w) noexcept {
+    const __m256i zero   = _mm256_setzero_si256();
+    const __m256i c16    = _mm256_set1_epi32(16);
+    const __m256i c128   = _mm256_set1_epi32(128);
+    const __m256i c255   = _mm256_set1_epi32(255);
+    const __m256i c298   = _mm256_set1_epi32(298);
+    const __m256i c541   = _mm256_set1_epi32(541);
+    const __m256i c55    = _mm256_set1_epi32(55);
+    const __m256i c136   = _mm256_set1_epi32(136);
+    const __m256i c458   = _mm256_set1_epi32(458);
+    const __m256i alpha  = _mm256_set1_epi32(static_cast<int>(0xFF000000u));
+
+    int x = 0;
+    for (; x + 8 <= w; x += 8) {
+        const __m128i y8  = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(sy + x));
+        uint32_t u4 = 0, v4 = 0;
+        std::memcpy(&u4, su + (x >> 1), 4u);
+        std::memcpy(&v4, sv + (x >> 1), 4u);
+        const __m128i u4v = _mm_cvtsi32_si128(static_cast<int>(u4));
+        const __m128i v4v = _mm_cvtsi32_si128(static_cast<int>(v4));
+        const __m128i u8  = _mm_unpacklo_epi8(u4v, u4v);
+        const __m128i v8  = _mm_unpacklo_epi8(v4v, v4v);
+
+        const __m256i y32 = _mm256_cvtepu8_epi32(y8);
+        const __m256i u32 = _mm256_cvtepu8_epi32(u8);
+        const __m256i v32 = _mm256_cvtepu8_epi32(v8);
+
+        const __m256i c = _mm256_mullo_epi32(_mm256_max_epi32(_mm256_sub_epi32(y32, c16), zero), c298);
+        const __m256i d = _mm256_sub_epi32(u32, c128);
+        const __m256i e = _mm256_sub_epi32(v32, c128);
+
+        __m256i b = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(c, _mm256_mullo_epi32(d, c541)), c128), 8);
+        __m256i g = _mm256_srai_epi32(
+            _mm256_add_epi32(_mm256_sub_epi32(_mm256_sub_epi32(c, _mm256_mullo_epi32(d, c55)),
+                                               _mm256_mullo_epi32(e, c136)),
+                             c128),
+            8);
+        __m256i r = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(c, _mm256_mullo_epi32(e, c458)), c128), 8);
+
+        b = _mm256_min_epi32(_mm256_max_epi32(b, zero), c255);
+        g = _mm256_min_epi32(_mm256_max_epi32(g, zero), c255);
+        r = _mm256_min_epi32(_mm256_max_epi32(r, zero), c255);
+
+        const __m256i bgra = _mm256_or_si256(
+            _mm256_or_si256(b, _mm256_slli_epi32(g, 8)),
+            _mm256_or_si256(_mm256_slli_epi32(r, 16), alpha));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + size_t(x) * 4u), bgra);
+    }
+    for (; x < w; ++x) {
+        ycbcr_to_bgra_bt709(sy[x], su[x >> 1], sv[x >> 1], out + size_t(x) * 4u);
+    }
+}
+
+LVS_YUV_AVX2_TARGET inline void i420_row_to_bgra_avx2_2to1(const uint8_t* sy, const uint8_t* su,
+                                                           const uint8_t* sv, uint8_t* out, int dst_w) noexcept {
+    const __m256i zero   = _mm256_setzero_si256();
+    const __m256i c16    = _mm256_set1_epi32(16);
+    const __m256i c128   = _mm256_set1_epi32(128);
+    const __m256i c255   = _mm256_set1_epi32(255);
+    const __m256i c298   = _mm256_set1_epi32(298);
+    const __m256i c541   = _mm256_set1_epi32(541);
+    const __m256i c55    = _mm256_set1_epi32(55);
+    const __m256i c136   = _mm256_set1_epi32(136);
+    const __m256i c458   = _mm256_set1_epi32(458);
+    const __m256i alpha  = _mm256_set1_epi32(static_cast<int>(0xFF000000u));
+    const __m128i shuf_e = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1);
+
+    int x = 0;
+    for (; x + 8 <= dst_w; x += 8) {
+        const __m128i y16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sy + size_t(x) * 2u));
+        const __m128i y8  = _mm_shuffle_epi8(y16, shuf_e);
+        const __m128i u8  = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(su + x));
+        const __m128i v8  = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(sv + x));
+
+        const __m256i y32 = _mm256_cvtepu8_epi32(y8);
+        const __m256i u32 = _mm256_cvtepu8_epi32(u8);
+        const __m256i v32 = _mm256_cvtepu8_epi32(v8);
+
+        const __m256i c = _mm256_mullo_epi32(_mm256_max_epi32(_mm256_sub_epi32(y32, c16), zero), c298);
+        const __m256i d = _mm256_sub_epi32(u32, c128);
+        const __m256i e = _mm256_sub_epi32(v32, c128);
+
+        __m256i b = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(c, _mm256_mullo_epi32(d, c541)), c128), 8);
+        __m256i g = _mm256_srai_epi32(
+            _mm256_add_epi32(_mm256_sub_epi32(_mm256_sub_epi32(c, _mm256_mullo_epi32(d, c55)),
+                                               _mm256_mullo_epi32(e, c136)),
+                             c128),
+            8);
+        __m256i r = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(c, _mm256_mullo_epi32(e, c458)), c128), 8);
+
+        b = _mm256_min_epi32(_mm256_max_epi32(b, zero), c255);
+        g = _mm256_min_epi32(_mm256_max_epi32(g, zero), c255);
+        r = _mm256_min_epi32(_mm256_max_epi32(r, zero), c255);
+
+        const __m256i bgra = _mm256_or_si256(
+            _mm256_or_si256(b, _mm256_slli_epi32(g, 8)),
+            _mm256_or_si256(_mm256_slli_epi32(r, 16), alpha));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + size_t(x) * 4u), bgra);
+    }
+    for (; x < dst_w; ++x) {
+        ycbcr_to_bgra_bt709(sy[x * 2], su[x], sv[x], out + size_t(x) * 4u);
+    }
+}
+
+inline void i420_row_to_bgra_sse2_1to1(const uint8_t* sy, const uint8_t* su,
+                                       const uint8_t* sv, uint8_t* out, int w) noexcept {
+    const __m128i zero  = _mm_setzero_si128();
+    const __m128i c16   = _mm_set1_epi16(16);
+    const __m128i c128_16 = _mm_set1_epi16(128);
+    const __m128i c128_32 = _mm_set1_epi32(128);
+    const __m128i c298  = _mm_set1_epi32(298);   // low 16 bits = 298, high 16 bits = 0 (for _mm_madd_epi16)
+    const __m128i c541  = _mm_set1_epi32(541);
+    const __m128i c55   = _mm_set1_epi32(55);
+    const __m128i c136  = _mm_set1_epi32(136);
+    const __m128i c458  = _mm_set1_epi32(458);
+    const __m128i alpha = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+    const __m128i mask16 = _mm_set1_epi32(0x0000FFFF);
+
+    auto clamp0_255_sse2 = [&](const __m128i v32) noexcept -> __m128i {
+        const __m128i p16 = _mm_packs_epi32(v32, v32);
+        const __m128i p8  = _mm_packus_epi16(p16, p16);
+        return _mm_unpacklo_epi16(_mm_unpacklo_epi8(p8, zero), zero);
+    };
+
+    int x = 0;
+    for (; x + 4 <= w; x += 4) {
+        uint32_t y4 = 0;
+        uint16_t u2 = 0, v2 = 0;
+        std::memcpy(&y4, sy + x, 4u);
+        std::memcpy(&u2, su + (x >> 1), 2u);
+        std::memcpy(&v2, sv + (x >> 1), 2u);
+
+        const __m128i y16 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(y4)), zero);
+        const __m128i u8  = _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(u2)),
+                                              _mm_cvtsi32_si128(static_cast<int>(u2)));
+        const __m128i v8  = _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(v2)),
+                                              _mm_cvtsi32_si128(static_cast<int>(v2)));
+        const __m128i u16 = _mm_unpacklo_epi8(u8, zero);
+        const __m128i v16 = _mm_unpacklo_epi8(v8, zero);
+
+        const __m128i y_sub = _mm_max_epi16(_mm_sub_epi16(y16, c16), zero);
+        const __m128i d16   = _mm_sub_epi16(u16, c128_16);
+        const __m128i e16   = _mm_sub_epi16(v16, c128_16);
+
+        // Place signed 16-bit values in low 16 bits of each 32-bit lane (high 16 bits = 0)
+        const __m128i y_lo = _mm_and_si128(_mm_unpacklo_epi16(y_sub, zero), mask16);
+        const __m128i d_lo = _mm_and_si128(_mm_unpacklo_epi16(d16, zero), mask16);
+        const __m128i e_lo = _mm_and_si128(_mm_unpacklo_epi16(e16, zero), mask16);
+
+        const __m128i c = _mm_madd_epi16(y_lo, c298);
+        __m128i b = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(c, _mm_madd_epi16(d_lo, c541)), c128_32), 8);
+        __m128i g = _mm_srai_epi32(
+            _mm_add_epi32(_mm_sub_epi32(_mm_sub_epi32(c, _mm_madd_epi16(d_lo, c55)),
+                                        _mm_madd_epi16(e_lo, c136)),
+                          c128_32),
+            8);
+        __m128i r = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(c, _mm_madd_epi16(e_lo, c458)), c128_32), 8);
+
+        b = clamp0_255_sse2(b);
+        g = clamp0_255_sse2(g);
+        r = clamp0_255_sse2(r);
+
+        const __m128i bgra = _mm_or_si128(
+            _mm_or_si128(b, _mm_slli_epi32(g, 8)),
+            _mm_or_si128(_mm_slli_epi32(r, 16), alpha));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + size_t(x) * 4u), bgra);
+    }
+    for (; x < w; ++x) {
+        ycbcr_to_bgra_bt709(sy[x], su[x >> 1], sv[x >> 1], out + size_t(x) * 4u);
+    }
+}
+
+#elif LVS_YUV_ARCH_NEON
+
+inline void nv12_uv_row_neon(const uint8_t* uv, uint8_t* du, uint8_t* dv, int cw) noexcept {
+    int c = 0;
+    for (; c + 16 <= cw; c += 16) {
+        const uint8x16_t v0 = vld1q_u8(uv + size_t(c) * 2u);
+        const uint8x16_t v1 = vld1q_u8(uv + size_t(c) * 2u + 16u);
+        vst1q_u8(du + c, vuzp1q_u8(v0, v1));
+        vst1q_u8(dv + c, vuzp2q_u8(v0, v1));
+    }
+    for (; c < cw; ++c) {
+        du[c] = uv[c * 2 + 0];
+        dv[c] = uv[c * 2 + 1];
+    }
+}
+
+inline void yuy2_pair_rows_neon(const uint8_t* s0, const uint8_t* s1,
+                                uint8_t* dy0, uint8_t* dy1,
+                                uint8_t* du, uint8_t* dv, int cw) noexcept {
+    int cx = 0;
+    for (; cx + 8 <= cw; cx += 8) {
+        const uint8x16_t a0 = vld1q_u8(s0 + size_t(cx) * 4u);
+        const uint8x16_t b0 = vld1q_u8(s0 + size_t(cx) * 4u + 16u);
+        const uint8x16_t a1 = vld1q_u8(s1 + size_t(cx) * 4u);
+        const uint8x16_t b1 = vld1q_u8(s1 + size_t(cx) * 4u + 16u);
+        vst1q_u8(dy0 + size_t(cx) * 2u, vuzp1q_u8(a0, b0));
+        vst1q_u8(dy1 + size_t(cx) * 2u, vuzp1q_u8(a1, b1));
+
+        const uint8x16_t uv_a = vuzp2q_u8(vrhaddq_u8(a0, a1), vrhaddq_u8(b0, b1));
+        const uint8x8_t lo = vget_low_u8(uv_a);
+        const uint8x8_t hi = vget_high_u8(uv_a);
+        vst1_u8(du + cx, vuzp1_u8(lo, hi));
+        vst1_u8(dv + cx, vuzp2_u8(lo, hi));
+    }
+    for (; cx < cw; ++cx) {
+        dy0[cx * 2 + 0] = s0[cx * 4 + 0];
+        dy0[cx * 2 + 1] = s0[cx * 4 + 2];
+        dy1[cx * 2 + 0] = s1[cx * 4 + 0];
+        dy1[cx * 2 + 1] = s1[cx * 4 + 2];
+        du[cx] = static_cast<uint8_t>((int(s0[cx * 4 + 1]) + int(s1[cx * 4 + 1]) + 1) >> 1);
+        dv[cx] = static_cast<uint8_t>((int(s0[cx * 4 + 3]) + int(s1[cx * 4 + 3]) + 1) >> 1);
+    }
+}
+
+inline void bgra_pair_rows_neon(const uint8_t* r0, const uint8_t* r1,
+                                uint8_t* dy0, uint8_t* dy1,
+                                uint8_t* du, uint8_t* dv, int cw) noexcept {
+    const uint8x8_t c47  = vdup_n_u8(47);
+    const uint8x8_t c157 = vdup_n_u8(157);
+    const uint8x8_t c16  = vdup_n_u8(16);
+    int cx = 0;
+    for (; cx + 4 <= cw; cx += 4) {
+        const uint8x8x4_t p0 = vld4_u8(r0 + size_t(cx) * 8u);
+        const uint8x8x4_t p1 = vld4_u8(r1 + size_t(cx) * 8u);
+        uint16x8_t y0 = vmull_u8(p0.val[2], c47);
+        y0 = vmlal_u8(y0, p0.val[1], c157);
+        y0 = vmlal_u8(y0, p0.val[0], c16);
+        uint16x8_t y1 = vmull_u8(p1.val[2], c47);
+        y1 = vmlal_u8(y1, p1.val[1], c157);
+        y1 = vmlal_u8(y1, p1.val[0], c16);
+        vst1_u8(dy0 + size_t(cx) * 2u, vadd_u8(vrshrn_n_u16(y0, 8), c16));
+        vst1_u8(dy1 + size_t(cx) * 2u, vadd_u8(vrshrn_n_u16(y1, 8), c16));
+
+        const uint16x4_t mb = vrshr_n_u16(vpadd_u16(vget_low_u16(vaddl_u8(p0.val[0], p1.val[0])),
+                                                    vget_high_u16(vaddl_u8(p0.val[0], p1.val[0]))), 2);
+        const uint16x4_t mg = vrshr_n_u16(vpadd_u16(vget_low_u16(vaddl_u8(p0.val[1], p1.val[1])),
+                                                    vget_high_u16(vaddl_u8(p0.val[1], p1.val[1]))), 2);
+        const uint16x4_t mr = vrshr_n_u16(vpadd_u16(vget_low_u16(vaddl_u8(p0.val[2], p1.val[2])),
+                                                    vget_high_u16(vaddl_u8(p0.val[2], p1.val[2]))), 2);
+        const int16x4_t srb = vreinterpret_s16_u16(mr);
+        const int16x4_t sgb = vreinterpret_s16_u16(mg);
+        const int16x4_t sbb = vreinterpret_s16_u16(mb);
+        int16x4_t u16 = vadd_s16(vrshr_n_s16(vadd_s16(vadd_s16(vmul_n_s16(srb, -26), vmul_n_s16(sgb, -87)),
+                                                      vmul_n_s16(sbb, 112)), 8), vdup_n_s16(128));
+        int16x4_t v16 = vadd_s16(vrshr_n_s16(vadd_s16(vadd_s16(vmul_n_s16(srb, 112), vmul_n_s16(sgb, -102)),
+                                                      vmul_n_s16(sbb, -10)), 8), vdup_n_s16(128));
+        uint8x8_t u8 = vqmovun_s16(vcombine_s16(u16, u16));
+        uint8x8_t v8 = vqmovun_s16(vcombine_s16(v16, v16));
+        vst1_lane_u32(reinterpret_cast<uint32_t*>(du + cx), vreinterpret_u32_u8(u8), 0);
+        vst1_lane_u32(reinterpret_cast<uint32_t*>(dv + cx), vreinterpret_u32_u8(v8), 0);
+    }
+    for (; cx < cw; ++cx) {
+        const uint8_t* p00 = r0 + size_t(cx * 2 + 0) * 4u;
+        const uint8_t* p01 = r0 + size_t(cx * 2 + 1) * 4u;
+        const uint8_t* p10 = r1 + size_t(cx * 2 + 0) * 4u;
+        const uint8_t* p11 = r1 + size_t(cx * 2 + 1) * 4u;
+        dy0[cx * 2 + 0] = clamp_u8(((47 * p00[2] + 157 * p00[1] + 16 * p00[0] + 128) >> 8) + 16);
+        dy0[cx * 2 + 1] = clamp_u8(((47 * p01[2] + 157 * p01[1] + 16 * p01[0] + 128) >> 8) + 16);
+        dy1[cx * 2 + 0] = clamp_u8(((47 * p10[2] + 157 * p10[1] + 16 * p10[0] + 128) >> 8) + 16);
+        dy1[cx * 2 + 1] = clamp_u8(((47 * p11[2] + 157 * p11[1] + 16 * p11[0] + 128) >> 8) + 16);
+        const int mr = (int(p00[2]) + int(p01[2]) + int(p10[2]) + int(p11[2]) + 2) >> 2;
+        const int mg = (int(p00[1]) + int(p01[1]) + int(p10[1]) + int(p11[1]) + 2) >> 2;
+        const int mb = (int(p00[0]) + int(p01[0]) + int(p10[0]) + int(p11[0]) + 2) >> 2;
+        du[cx] = clamp_u8(((-26 * mr - 87 * mg + 112 * mb + 128) >> 8) + 128);
+        dv[cx] = clamp_u8(((112 * mr - 102 * mg - 10 * mb + 128) >> 8) + 128);
+    }
+}
+
+inline void i420_row_to_bgra_neon_1to1(const uint8_t* sy, const uint8_t* su,
+                                       const uint8_t* sv, uint8_t* out, int w) noexcept {
+    const int32x4_t zero = vdupq_n_s32(0);
+    const int32x4_t c16  = vdupq_n_s32(16);
+    const int32x4_t c128 = vdupq_n_s32(128);
+    const int32x4_t c255 = vdupq_n_s32(255);
+    int x = 0;
+    for (; x + 8 <= w; x += 8) {
+        const uint8x8_t y8  = vld1_u8(sy + x);
+        uint32_t u4 = 0, v4 = 0;
+        std::memcpy(&u4, su + (x >> 1), 4u);
+        std::memcpy(&v4, sv + (x >> 1), 4u);
+        const uint8x8_t u8 = vzip1_u8(vreinterpret_u8_u32(vdup_n_u32(u4)),
+                                      vreinterpret_u8_u32(vdup_n_u32(u4)));
+        const uint8x8_t v8 = vzip1_u8(vreinterpret_u8_u32(vdup_n_u32(v4)),
+                                      vreinterpret_u8_u32(vdup_n_u32(v4)));
+        const uint16x8_t y16 = vmovl_u8(y8);
+        const uint16x8_t u16 = vmovl_u8(u8);
+        const uint16x8_t v16 = vmovl_u8(v8);
+
+        auto conv4 = [&](uint16x4_t yq, uint16x4_t uq, uint16x4_t vq,
+                         int32x4_t& ob, int32x4_t& og, int32x4_t& or_) noexcept {
+            const int32x4_t c = vmulq_n_s32(vmaxq_s32(vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(yq)), c16), zero), 298);
+            const int32x4_t d = vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(uq)), c128);
+            const int32x4_t e = vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(vq)), c128);
+            ob  = vminq_s32(vmaxq_s32(vshrq_n_s32(vaddq_s32(vmlaq_n_s32(c, d, 541), c128), 8), zero), c255);
+            og  = vminq_s32(vmaxq_s32(vshrq_n_s32(vaddq_s32(vmlsq_n_s32(vmlsq_n_s32(c, d, 55), e, 136), c128), 8), zero), c255);
+            or_ = vminq_s32(vmaxq_s32(vshrq_n_s32(vaddq_s32(vmlaq_n_s32(c, e, 458), c128), 8), zero), c255);
+        };
+        int32x4_t bl, gl, rl, bh, gh, rh;
+        conv4(vget_low_u16(y16), vget_low_u16(u16), vget_low_u16(v16), bl, gl, rl);
+        conv4(vget_high_u16(y16), vget_high_u16(u16), vget_high_u16(v16), bh, gh, rh);
+
+        uint8x8x4_t bgra{};
+        bgra.val[0] = vmovn_u16(vcombine_u16(vmovn_u32(vreinterpretq_u32_s32(bl)), vmovn_u32(vreinterpretq_u32_s32(bh))));
+        bgra.val[1] = vmovn_u16(vcombine_u16(vmovn_u32(vreinterpretq_u32_s32(gl)), vmovn_u32(vreinterpretq_u32_s32(gh))));
+        bgra.val[2] = vmovn_u16(vcombine_u16(vmovn_u32(vreinterpretq_u32_s32(rl)), vmovn_u32(vreinterpretq_u32_s32(rh))));
+        bgra.val[3] = vdup_n_u8(255u);
+        vst4_u8(out + size_t(x) * 4u, bgra);
+    }
+    for (; x < w; ++x) {
+        ycbcr_to_bgra_bt709(sy[x], su[x >> 1], sv[x >> 1], out + size_t(x) * 4u);
+    }
+}
+
+#endif
+
+}  // namespace simd_detail
+
+// Fast NV12 -> Planar I420 (AVX2 / SSE2 / ARM NEON + exact scalar tail)
+inline void nv12_to_i420(const uint8_t* src_y, int y_stride,
+                         const uint8_t* src_uv, int uv_stride,
+                         int w, int h, PlanarI420Frame& out) {
+    w &= ~1;
+    h &= ~1;
+    out.resize(w, h);
+    if (w <= 0 || h <= 0) return;
+    for (int r = 0; r < h; ++r) {
+        std::memcpy(out.y.data() + size_t(r) * size_t(w),
+                    src_y + size_t(r) * size_t(y_stride), size_t(w));
+    }
+    const int cw = w / 2;
+    const int ch = h / 2;
+#if LVS_YUV_ARCH_X86
+    const bool use_avx2 = simd::cpu_has_avx2();
+    for (int r = 0; r < ch; ++r) {
+        const uint8_t* uv = src_uv + size_t(r) * size_t(uv_stride);
+        uint8_t* du       = out.u.data() + size_t(r) * size_t(cw);
+        uint8_t* dv       = out.v.data() + size_t(r) * size_t(cw);
+        if (use_avx2) {
+            simd_detail::nv12_uv_row_avx2(uv, du, dv, cw);
+        } else {
+            simd_detail::nv12_uv_row_sse2(uv, du, dv, cw);
+        }
+    }
+#elif LVS_YUV_ARCH_NEON
+    for (int r = 0; r < ch; ++r) {
+        simd_detail::nv12_uv_row_neon(src_uv + size_t(r) * size_t(uv_stride),
+                                      out.u.data() + size_t(r) * size_t(cw),
+                                      out.v.data() + size_t(r) * size_t(cw), cw);
+    }
+#else
+    nv12_to_i420_scalar(src_y, y_stride, src_uv, uv_stride, w, h, out);
+#endif
+}
+
+// Fast YUY2 (Y0 U0 Y1 V0 packed 4:2:2) -> Planar I420 (AVX2 / SSE2 / ARM NEON + exact scalar tail)
+inline void yuy2_to_i420(const uint8_t* src, int src_stride,
+                         int w, int h, PlanarI420Frame& out) {
+    w &= ~1;
+    h &= ~1;
+    out.resize(w, h);
+    if (w <= 0 || h <= 0) return;
+    const int cw = w / 2;
+    const int ch = h / 2;
+#if LVS_YUV_ARCH_X86
+    const bool use_avx2 = simd::cpu_has_avx2();
+    for (int cy = 0; cy < ch; ++cy) {
+        const uint8_t* s0 = src + size_t(cy * 2 + 0) * size_t(src_stride);
+        const uint8_t* s1 = src + size_t(cy * 2 + 1) * size_t(src_stride);
+        uint8_t* dy0      = out.y.data() + size_t(cy * 2 + 0) * size_t(w);
+        uint8_t* dy1      = out.y.data() + size_t(cy * 2 + 1) * size_t(w);
+        uint8_t* du       = out.u.data() + size_t(cy) * size_t(cw);
+        uint8_t* dv       = out.v.data() + size_t(cy) * size_t(cw);
+        if (use_avx2) {
+            simd_detail::yuy2_pair_rows_avx2(s0, s1, dy0, dy1, du, dv, cw);
+        } else {
+            simd_detail::yuy2_pair_rows_sse2(s0, s1, dy0, dy1, du, dv, cw);
+        }
+    }
+#elif LVS_YUV_ARCH_NEON
+    for (int cy = 0; cy < ch; ++cy) {
+        simd_detail::yuy2_pair_rows_neon(
+            src + size_t(cy * 2 + 0) * size_t(src_stride),
+            src + size_t(cy * 2 + 1) * size_t(src_stride),
+            out.y.data() + size_t(cy * 2 + 0) * size_t(w),
+            out.y.data() + size_t(cy * 2 + 1) * size_t(w),
+            out.u.data() + size_t(cy) * size_t(cw),
+            out.v.data() + size_t(cy) * size_t(cw), cw);
+    }
+#else
+    yuy2_to_i420_scalar(src, src_stride, w, h, out);
+#endif
+}
+
+// BGRA8888 / RGB32 -> Planar I420 (AVX2 / ARM NEON + exact scalar tail)
+inline void bgra_to_i420(const uint8_t* src, int src_stride, bool bottom_up,
+                         int w, int h, PlanarI420Frame& out) {
+    w &= ~1;
+    h &= ~1;
+    out.resize(w, h);
+    if (w <= 0 || h <= 0) return;
+    const int cw = w / 2;
+    const int ch = h / 2;
+    auto row_ptr = [&](int y) -> const uint8_t* {
+        const int ry = bottom_up ? (h - 1 - y) : y;
+        return src + size_t(ry) * size_t(src_stride);
+    };
+#if LVS_YUV_ARCH_X86
+    if (simd::cpu_has_avx2()) {
+        for (int cy = 0; cy < ch; ++cy) {
+            simd_detail::bgra_pair_rows_avx2(
+                row_ptr(cy * 2 + 0), row_ptr(cy * 2 + 1),
+                out.y.data() + size_t(cy * 2 + 0) * size_t(w),
+                out.y.data() + size_t(cy * 2 + 1) * size_t(w),
+                out.u.data() + size_t(cy) * size_t(cw),
+                out.v.data() + size_t(cy) * size_t(cw), cw);
+        }
+        return;
+    }
+    bgra_to_i420_scalar(src, src_stride, bottom_up, w, h, out);
+#elif LVS_YUV_ARCH_NEON
+    for (int cy = 0; cy < ch; ++cy) {
+        simd_detail::bgra_pair_rows_neon(
+            row_ptr(cy * 2 + 0), row_ptr(cy * 2 + 1),
+            out.y.data() + size_t(cy * 2 + 0) * size_t(w),
+            out.y.data() + size_t(cy * 2 + 1) * size_t(w),
+            out.u.data() + size_t(cy) * size_t(cw),
+            out.v.data() + size_t(cy) * size_t(cw), cw);
+    }
+#else
+    bgra_to_i420_scalar(src, src_stride, bottom_up, w, h, out);
+#endif
+}
+
+// Planar I420 -> BGRA8888 (AVX2 / SSE2 / ARM NEON + exact scalar tail)
+inline void i420_to_bgra_preview(const PlanarI420Frame& in,
+                                 int dst_w, int dst_h,
+                                 uint8_t* dst_bgra, int dst_stride) {
+    if (in.width <= 0 || in.height <= 0 || dst_w <= 0 || dst_h <= 0 || !dst_bgra) return;
+    const int sw  = in.width;
+    const int sh  = in.height;
+    const int scw = sw / 2;
+
+    if (sw == dst_w && sh == dst_h) {
+#if LVS_YUV_ARCH_X86
+        const bool use_avx2 = simd::cpu_has_avx2();
+        for (int y = 0; y < dst_h; ++y) {
+            const uint8_t* sy = in.y.data() + size_t(y) * size_t(sw);
+            const uint8_t* su = in.u.data() + size_t(y / 2) * size_t(scw);
+            const uint8_t* sv = in.v.data() + size_t(y / 2) * size_t(scw);
+            uint8_t* out      = dst_bgra + size_t(y) * size_t(dst_stride);
+            if (use_avx2) {
+                simd_detail::i420_row_to_bgra_avx2_1to1(sy, su, sv, out, dst_w);
+            } else {
+                simd_detail::i420_row_to_bgra_sse2_1to1(sy, su, sv, out, dst_w);
+            }
+        }
+        return;
+#elif LVS_YUV_ARCH_NEON
+        for (int y = 0; y < dst_h; ++y) {
+            simd_detail::i420_row_to_bgra_neon_1to1(
+                in.y.data() + size_t(y) * size_t(sw),
+                in.u.data() + size_t(y / 2) * size_t(scw),
+                in.v.data() + size_t(y / 2) * size_t(scw),
+                dst_bgra + size_t(y) * size_t(dst_stride), dst_w);
+        }
+        return;
+#else
+        i420_to_bgra_preview_scalar(in, dst_w, dst_h, dst_bgra, dst_stride);
+        return;
+#endif
+    }
+
+#if LVS_YUV_ARCH_X86
+    // Fast 2:1 downscale path (e.g. 1920x1080 -> 960x540 local 3x3 preview)
+    if (sw == dst_w * 2 && sh == dst_h * 2 && simd::cpu_has_avx2()) {
+        for (int y = 0; y < dst_h; ++y) {
+            const int sy_idx  = y * 2;
+            const uint8_t* sy = in.y.data() + size_t(sy_idx) * size_t(sw);
+            const uint8_t* su = in.u.data() + size_t(y) * size_t(scw);
+            const uint8_t* sv = in.v.data() + size_t(y) * size_t(scw);
+            uint8_t* out      = dst_bgra + size_t(y) * size_t(dst_stride);
+            simd_detail::i420_row_to_bgra_avx2_2to1(sy, su, sv, out, dst_w);
+        }
+        return;
+    }
+#endif
+
+    i420_to_bgra_preview_scalar(in, dst_w, dst_h, dst_bgra, dst_stride);
 }
 
 // Aspect-preserving letterbox/pillarbox I420 scaler + horizontal mirror / 180-deg flip

@@ -756,8 +756,43 @@ private:
         OpenSession ses;
         yuv::PlanarI420Frame frame;
         yuv::PlanarI420Frame slate;
-        bool read_in_flight = false;
-        auto last_good_tp   = std::chrono::steady_clock::now();
+        bool read_in_flight    = false;
+        auto last_good_tp      = std::chrono::steady_clock::now();
+        int64_t mf_rel_off_ns  = 0;
+        bool    has_mf_rel_off = false;
+
+        auto resolve_capture_pts_ns = [&](LONGLONG sample_mf_ts_100ns) noexcept -> uint64_t {
+            const uint64_t pre_mono_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+            uint64_t pts_ns = pre_mono_ns;
+            if (sample_mf_ts_100ns > 0LL) {
+                const LONGLONG mf_now_100ns = ::MFGetSystemTime();
+                const int64_t  delta_100ns  = static_cast<int64_t>(mf_now_100ns - sample_mf_ts_100ns);
+                if (delta_100ns >= -5'000'000LL && delta_100ns <= 5'000'000LL) {
+                    // Driver reports IMFSample timestamps in the MFGetSystemTime() (QPC 100 ns) domain
+                    const int64_t adj = static_cast<int64_t>(pre_mono_ns) - delta_100ns * 100LL;
+                    if (adj > 0LL) pts_ns = static_cast<uint64_t>(adj);
+                } else {
+                    // Driver reports stream-relative 100 ns ticks starting near 0: anchor once to monotonic clock
+                    const int64_t raw_ns = static_cast<int64_t>(sample_mf_ts_100ns) * 100LL;
+                    if (!has_mf_rel_off) {
+                        mf_rel_off_ns  = static_cast<int64_t>(pre_mono_ns) - raw_ns;
+                        has_mf_rel_off = true;
+                    }
+                    int64_t est = raw_ns + mf_rel_off_ns;
+                    const int64_t drift = static_cast<int64_t>(pre_mono_ns) - est;
+                    if (drift < -150'000'000LL || drift > 150'000'000LL) {
+                        mf_rel_off_ns = static_cast<int64_t>(pre_mono_ns) - raw_ns;
+                        est           = static_cast<int64_t>(pre_mono_ns);
+                    }
+                    if (est > 0LL) pts_ns = static_cast<uint64_t>(est);
+                }
+            }
+            const uint64_t lat_comp_ns = static_cast<uint64_t>(
+                std::max(0, capture_card_latency_ms_.load(std::memory_order_relaxed))) * 1'000'000ULL;
+            return (pts_ns > lat_comp_ns) ? (pts_ns - lat_comp_ns) : pts_ns;
+        };
 
         while (running_.load(std::memory_order_acquire)) {
             if (!ses.reader || !ses.async_cb) {
@@ -833,6 +868,9 @@ private:
                 }
             }
             if (!sample) continue;
+
+            // Resolve hardware IMFSample PTS in monotonic ns BEFORE locking/converting pixels
+            const uint64_t capture_ts_ns = resolve_capture_pts_ns(mf_ts);
 
             const int w = ses.width & ~1;
             const int h = ses.height & ~1;
@@ -922,10 +960,7 @@ private:
                         last_good_tp = std::chrono::steady_clock::now();
                         reconnecting_.store(false, std::memory_order_release);
                         if (cb_) {
-                            const uint64_t ts_ns = static_cast<uint64_t>(
-                                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                    last_good_tp.time_since_epoch()).count());
-                            cb_(frame, ts_ns, fmt_lbl, false);
+                            cb_(frame, capture_ts_ns, fmt_lbl, false);
                         }
                     } else {
                         (void)refresh_current_media_type(ses);
@@ -949,6 +984,7 @@ private:
     int                  req_w_      = 1920;
     int                  req_h_      = 1080;
     int                  req_fps_    = 60;
+    std::atomic<int>     capture_card_latency_ms_{0};
     std::atomic<bool>    running_{false};
     std::atomic<bool>    reconnecting_{false};
     CapturedI420Callback cb_;

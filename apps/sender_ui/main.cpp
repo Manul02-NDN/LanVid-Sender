@@ -21,6 +21,7 @@
 #include <string>
 
 #include "app/sender_app.hpp"
+#include "lanvid/lv_diag_flight_recorder.h"
 
 namespace {
 
@@ -124,6 +125,9 @@ struct Win32D3d11Host {
 }  // namespace
 
 int main(int argc, char** argv) {
+    (void)lv_diag_init("LanVid-Sender", "3.1.0");
+    lv_diag_install_crash_handler();
+
     lvs::ui::LaunchOptions opts{};
     int run_seconds = 0;
 
@@ -282,5 +286,6 @@ int main(int argc, char** argv) {
     }
     SDL_DestroyWindow(win);
     SDL_Quit();
+    lv_diag_shutdown();
     return 0;
 }

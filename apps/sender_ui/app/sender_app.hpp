@@ -3,9 +3,12 @@
 
 #include <SDL3/SDL.h>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <deque>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <lanvid/lanvid_sdk.h>
@@ -48,7 +51,10 @@ public:
     void tick_and_render(uint64_t now_ms);
 
 private:
-    void refresh_hardware_lists();
+    void request_hardware_refresh_async();
+    void request_discovery_scan_async();
+    void poll_async_results(uint64_t now_ms);
+    void export_diagnostics_report(uint64_t now_ms);
     void assign_device_to_slot(int slot_idx, const std::string& device_id, const std::string& friendly_name,
                                uint64_t now_ms);
     void clear_slot(int slot_idx, uint64_t now_ms);
@@ -105,6 +111,23 @@ private:
     uint64_t            toast_until_ms_   = 0;
     bool                toast_err_        = false;
     bool                cfg_save_pending_ = false;
+
+    // Async background workers (zero UI-thread blocking for HW enum, LAN discovery, engine start/stop)
+    std::mutex                        async_mu_;
+    std::atomic<bool>                 hw_refresh_in_flight_{false};
+    std::atomic<bool>                 hw_refresh_ready_{false};
+    std::atomic<bool>                 discovery_in_flight_{false};
+    std::atomic<bool>                 discovery_ready_{false};
+    std::atomic<bool>                 engine_starting_{false};
+    std::atomic<bool>                 auto_populate_on_first_hw_{false};
+    std::vector<LvsPhysicalCameraInfo> staged_cameras_;
+    std::vector<LvsAudioInputInfo>     staged_audio_;
+    std::vector<LvsGpuDeviceInfo>      staged_gpus_;
+    std::vector<LvNetInterfaceInfo>    staged_nics_;
+    std::vector<LV_DiscoveredPeer>     staged_receivers_;
+    std::thread                        hw_thread_;
+    std::thread                        discovery_thread_;
+    std::thread                        engine_start_thread_;
 };
 
 }  // namespace lvs::ui

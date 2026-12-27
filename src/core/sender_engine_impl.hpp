@@ -4,16 +4,20 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <lanvid/lanvid_sdk.h>
 
 #include "audio/audio_input.hpp"
 #include "capture/physical_camera.hpp"
 #include "capture/preview_mailbox.hpp"
+#include "core/shared_nic_pacer.hpp"
+#include "core/tally_watchdog.hpp"
 #include "lanvid_sender/sender_c_api.h"
 
 #if defined(LVS_HAS_ULLC_TX)
@@ -22,9 +26,42 @@
 
 namespace lvs {
 
+// Detects weak hardware (<= 4 logical CPUs or low-tier integrated/software GPU).
+bool detect_weak_hardware(std::string* out_reason = nullptr);
+
+// Computes bounded per-slot codec worker threads so total workers across all active slots
+// never exceed clamp(hardware_concurrency(), 4, 16) (and <= hw_threads on <= 8-thread CPUs).
+int32_t compute_bounded_slot_encoder_threads(uint32_t active_slots, bool weak_hw_eco) noexcept;
+
+class SenderSlotCoordinator;
+
+// Bounded shared lifecycle thread pool (2 workers) replacing 9 per-slot idle worker threads.
+class SlotLifecyclePool {
+public:
+    explicit SlotLifecyclePool(size_t worker_count = 2u);
+    ~SlotLifecyclePool();
+
+    SlotLifecyclePool(const SlotLifecyclePool&) = delete;
+    SlotLifecyclePool& operator=(const SlotLifecyclePool&) = delete;
+
+    void enqueue(SenderSlotCoordinator* slot);
+    void shutdown();
+
+private:
+    void worker_main();
+
+    std::mutex                        mu_;
+    std::condition_variable           cv_;
+    std::deque<SenderSlotCoordinator*> queue_;
+    bool                              stop_ = false;
+    std::vector<std::thread>          workers_;
+};
+
 class SenderSlotCoordinator {
 public:
-    explicit SenderSlotCoordinator(int slot_index);
+    SenderSlotCoordinator(int slot_index,
+                          SlotLifecyclePool* pool,
+                          const std::atomic<uint32_t>* configured_enabled_slots);
     ~SenderSlotCoordinator();
 
     SenderSlotCoordinator(const SenderSlotCoordinator&) = delete;
@@ -34,13 +71,15 @@ public:
                                 const std::string& secondary_nic,
                                 bool enable_preview,
                                 bool allow_virtual_cameras);
+    void set_weak_hw_eco(bool eco) noexcept { weak_hw_eco_.store(eco, std::memory_order_release); }
+    bool weak_hw_eco() const noexcept { return weak_hw_eco_.load(std::memory_order_acquire); }
 
-    // Non-blocking: records the desired state and wakes the slot worker thread, which diffs it
+    // Non-blocking: records the desired state and wakes the shared lifecycle pool, which diffs it
     // against the applied state and restarts only what actually changed (camera / audio / TX).
     int apply_config(const LvsSlotConfig& cfg, bool engine_running);
     LvsSlotConfig current_config() const;
 
-    // Non-blocking (handled by the slot worker thread).
+    // Non-blocking (handled by the shared lifecycle pool).
     int set_transmitting(bool transmitting);
     int force_keyframe();
 
@@ -51,11 +90,14 @@ public:
     // Waits until the worker applied every request issued so far (timeout_ms < 0 = forever).
     bool wait_idle(int timeout_ms);
 
+    // Executed by SlotLifecyclePool workers.
+    void process_pending_requests();
+
     // Lock-free with respect to the lifecycle: never waits for camera / encoder start or stop.
     LvsSlotStatus status_snapshot() const;
     bool acquire_preview(uint64_t after_seq, LvsPreviewFrameView& out_view);
 
-    // Periodic maintenance (polls tally, refreshes cached TX stats, broadcasts ULLC EpochInfo)
+    // Periodic maintenance (polls tally + 3000 ms watchdog, refreshes cached TX stats, broadcasts ULLC EpochInfo)
     void tick_maintenance(uint64_t now_ms);
 
     static LvsSlotConfig normalize_config(int slot_index, const LvsSlotConfig& in);
@@ -104,7 +146,7 @@ private:
         std::string   secondary_nic;
     };
 
-    void worker_loop();
+    void schedule_work_locked();
     void reconcile_locked(const LvsSlotConfig& next, bool engine_active, int tx_req);
     void publish_locked();
     void start_camera_locked();
@@ -154,17 +196,17 @@ private:
     mutable std::mutex live_mu_;       // leaf: LiveConfig
     std::mutex         frame_mu_;      // guards scaled_work_
 
-    // Desired state (written by API callers, consumed by the worker)
+    // Desired state (written by API callers, consumed by SlotLifecyclePool)
     mutable std::mutex      req_mu_;
-    std::condition_variable req_cv_;
     std::condition_variable idle_cv_;
     LvsSlotConfig           desired_cfg_{};
     bool                    desired_engine_active_ = false;
     int                     pending_tx_req_        = -1;  // -1 none, 0 stop, 1 start
     uint64_t                req_gen_               = 0;
     uint64_t                done_gen_              = 0;
-    bool                    quit_                  = false;
-    std::thread             worker_;
+    bool                    queued_                = false;
+    SlotLifecyclePool*      lifecycle_pool_        = nullptr;
+    const std::atomic<uint32_t>* configured_enabled_slots_ = nullptr;
 
     // Applied state (worker thread, under lifecycle_mu_)
     LvsSlotConfig cfg_{};
@@ -177,6 +219,7 @@ private:
 
     std::atomic<bool> enable_preview_{true};
     std::atomic<bool> allow_virtual_{false};
+    std::atomic<bool> weak_hw_eco_{false};
 
     std::shared_ptr<IPhysicalCameraBackend> cam_backend_;
     std::shared_ptr<IAudioInputBackend>     audio_backend_;
@@ -184,10 +227,13 @@ private:
     yuv::PlanarI420Frame                    scaled_work_;
 
     // Frame-path parameters (read per frame without locks)
-    std::atomic<int32_t> frame_w_{1920};
-    std::atomic<int32_t> frame_h_{1080};
-    std::atomic<int32_t> frame_rot_{0};
-    std::atomic<bool>    frame_mirror_{false};
+    std::atomic<int32_t>  frame_w_{1920};
+    std::atomic<int32_t>  frame_h_{1080};
+    std::atomic<int32_t>  frame_fps_{60};
+    std::atomic<uint32_t> frame_on_air_kbps_{35000u};
+    std::atomic<int32_t>  frame_rot_{0};
+    std::atomic<bool>     frame_mirror_{false};
+    uint64_t              last_cap_ts_ns_ = 0ULL;
 
     // ULLC-HE v12.2 Auto-Discovery Server + Live GPU/CPU Transmitter + Companion Audio Sender
     LvUllcCamServerHandle*              ullc_srv_        = nullptr;
@@ -213,7 +259,8 @@ private:
     std::atomic<float>    cap_fps_{0.0f};
     uint64_t              cap_fps_t0_ns_   = 0;
     uint32_t              cap_fps_cnt_     = 0;
-    std::atomic<uint8_t>  lvsp_tally_{0};
+    TallyWatchdog         tally_watchdog_{TallyWatchdog::kDefaultTimeoutMs};
+    uint64_t              last_ullc_ctrl_rx_ = 0ULL;
     std::atomic<int32_t>  assigned_gpu_{-1};
 
     mutable std::mutex    meta_mu_;
@@ -254,8 +301,11 @@ private:
     std::string        resolved_cfg_path_;
     std::atomic<bool>  running_{false};
 
+    std::unique_ptr<SlotLifecyclePool>                              lifecycle_pool_;
     std::array<std::unique_ptr<SenderSlotCoordinator>, LVS_MAX_SLOTS> slots_;
-    std::thread maintenance_thread_;
+    std::thread                                                     maintenance_thread_;
+    std::atomic<bool>                                               weak_hw_eco_{false};
+    std::atomic<uint32_t>                                           configured_enabled_slots_{1u};
 };
 
 }  // namespace lvs

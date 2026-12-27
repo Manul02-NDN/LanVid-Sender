@@ -5,6 +5,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+
+#include "lanvid/lv_diag_flight_recorder.h"
 
 namespace lvs::ui {
 
@@ -70,8 +73,6 @@ bool SenderApp::init(SDL_Window* win, SDL_Renderer* renderer, const LaunchOption
         copy_cstr(cfg_.config_path, sizeof(cfg_.config_path), "none");
     }
 
-    refresh_hardware_lists();
-
     bool loaded_existing = false;
     if (!ephemeral_) {
         loaded_existing = (lvs_load_config("", &cfg_) == LVS_OK);
@@ -103,29 +104,30 @@ bool SenderApp::init(SDL_Window* win, SDL_Renderer* renderer, const LaunchOption
             }
         }
     } else if (!loaded_existing) {
-        // Zero-config first launch: auto-populate any plugged-in physical cameras into Slots 1..N!
-        int slot_cursor = 0;
-        for (const auto& cam : hw_cameras_) {
-            if (cam.is_synthetic || cam.is_virtual) continue;
-            if (slot_cursor >= LVS_MAX_SLOTS) break;
-            auto& s         = cfg_.slots[slot_cursor];
-            s.enabled       = 1u;
-            s.auto_start_tx = 1u;
-            copy_cstr(s.video_device_id, sizeof(s.video_device_id), cam.device_id);
-            std::snprintf(s.camera_name, sizeof(s.camera_name), "Cam %d - %.48s",
-                          slot_cursor + 1, cam.friendly_name);
-            ++slot_cursor;
-        }
+        // Zero-config first launch: auto-populate once background hardware enumeration completes
+        auto_populate_on_first_hw_.store(true, std::memory_order_release);
     }
 
-    const bool ok = (engine_.start(cfg_) == LVS_OK);
-    if (ok && sanitized && !ephemeral_) {
-        (void)engine_.save_config();
-    }
-    return ok;
+    // Launch hardware enumeration & engine start asynchronously so the UI renders immediately without blocking!
+    request_hardware_refresh_async();
+    engine_starting_.store(true, std::memory_order_release);
+    const LvsEngineConfig start_cfg = cfg_;
+    const bool save_after           = sanitized && !ephemeral_;
+    if (engine_start_thread_.joinable()) engine_start_thread_.join();
+    engine_start_thread_ = std::thread([this, start_cfg, save_after]() {
+        const bool ok = (engine_.start(start_cfg) == LVS_OK);
+        if (ok && save_after) {
+            (void)engine_.save_config();
+        }
+        engine_starting_.store(false, std::memory_order_release);
+    });
+    return true;
 }
 
 void SenderApp::shutdown() {
+    if (engine_start_thread_.joinable()) engine_start_thread_.join();
+    if (hw_thread_.joinable()) hw_thread_.join();
+    if (discovery_thread_.joinable()) discovery_thread_.join();
     if (cfg_save_pending_ && !ephemeral_) {
         (void)engine_.save_config();
         cfg_save_pending_ = false;
@@ -141,14 +143,106 @@ void SenderApp::set_d3d11_context(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
 }
 #endif
 
-void SenderApp::refresh_hardware_lists() {
-    hw_cameras_ = lvs::SenderEngine::enumerate_cameras(cfg_.show_virtual_cameras != 0);
-    hw_audio_   = lvs::SenderEngine::enumerate_audio_inputs();
-    hw_gpus_    = lvs::SenderEngine::enumerate_gpus();
+void SenderApp::request_hardware_refresh_async() {
+    bool expected = false;
+    if (!hw_refresh_in_flight_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (hw_thread_.joinable()) hw_thread_.join();
+    const bool show_vcam = (cfg_.show_virtual_cameras != 0u);
+    hw_thread_ = std::thread([this, show_vcam]() {
+        auto cams  = lvs::SenderEngine::enumerate_cameras(show_vcam);
+        auto auds  = lvs::SenderEngine::enumerate_audio_inputs();
+        auto gpus  = lvs::SenderEngine::enumerate_gpus();
+        LvNetInterfaceInfo nics[16]{};
+        const int n = lv_net_list_interfaces(nics, 16);
+        std::vector<LvNetInterfaceInfo> nic_vec(nics, nics + std::max(0, n));
+        {
+            std::lock_guard<std::mutex> lk(async_mu_);
+            staged_cameras_ = std::move(cams);
+            staged_audio_   = std::move(auds);
+            staged_gpus_    = std::move(gpus);
+            staged_nics_    = std::move(nic_vec);
+        }
+        hw_refresh_ready_.store(true, std::memory_order_release);
+        hw_refresh_in_flight_.store(false, std::memory_order_release);
+    });
+}
 
-    LvNetInterfaceInfo nics[16]{};
-    const int n = lv_net_list_interfaces(nics, 16);
-    hw_nics_.assign(nics, nics + std::max(0, n));
+void SenderApp::request_discovery_scan_async() {
+    bool expected = false;
+    if (!discovery_in_flight_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (discovery_thread_.joinable()) discovery_thread_.join();
+    discovery_thread_ = std::thread([this]() {
+        LV_DiscoveredPeer peers[16]{};
+        const int np = lv_discovery_scan_peers(180, 0, peers, 16);
+        std::vector<LV_DiscoveredPeer> found(peers, peers + std::max(0, np));
+        {
+            std::lock_guard<std::mutex> lk(async_mu_);
+            staged_receivers_ = std::move(found);
+        }
+        discovery_ready_.store(true, std::memory_order_release);
+        discovery_in_flight_.store(false, std::memory_order_release);
+    });
+}
+
+void SenderApp::poll_async_results(uint64_t now_ms) {
+    if (hw_refresh_ready_.exchange(false, std::memory_order_acq_rel)) {
+        std::lock_guard<std::mutex> lk(async_mu_);
+        hw_cameras_ = std::move(staged_cameras_);
+        hw_audio_   = std::move(staged_audio_);
+        hw_gpus_    = std::move(staged_gpus_);
+        hw_nics_    = std::move(staged_nics_);
+        if (auto_populate_on_first_hw_.exchange(false, std::memory_order_acq_rel)) {
+            int slot_cursor = 0;
+            for (const auto& cam : hw_cameras_) {
+                if (cam.is_synthetic || cam.is_virtual) continue;
+                if (slot_cursor >= LVS_MAX_SLOTS) break;
+                auto& s         = cfg_.slots[slot_cursor];
+                s.enabled       = 1u;
+                s.auto_start_tx = 1u;
+                copy_cstr(s.video_device_id, sizeof(s.video_device_id), cam.device_id);
+                std::snprintf(s.camera_name, sizeof(s.camera_name), "Cam %d - %.48s",
+                              slot_cursor + 1, cam.friendly_name);
+                engine_.configure_slot(slot_cursor, s);
+                ++slot_cursor;
+            }
+        }
+    }
+    if (discovery_ready_.exchange(false, std::memory_order_acq_rel)) {
+        std::lock_guard<std::mutex> lk(async_mu_);
+        discovered_receivers_ = std::move(staged_receivers_);
+        char msg[128]{};
+        std::snprintf(msg, sizeof(msg),
+                      lang_ == UiLang::Uk ? "Знайдено приймачів у LAN: %zu" : "Discovered LAN receivers: %zu",
+                      discovered_receivers_.size());
+        show_toast(msg, now_ms);
+    }
+}
+
+void SenderApp::export_diagnostics_report(uint64_t now_ms) {
+    char dir[LV_DIAG_PATH_MAX]{};
+    lv_diag_default_storage_dir(dir, sizeof(dir));
+    char path[LV_DIAG_PATH_MAX]{};
+    const unsigned long long ts = static_cast<unsigned long long>(std::time(nullptr));
+#if defined(_WIN32)
+    std::snprintf(path, sizeof(path), "%s\\lanvid_sender_%llu.lvdiag", dir, ts);
+#else
+    std::snprintf(path, sizeof(path), "%s/lanvid_sender_%llu.lvdiag", dir, ts);
+#endif
+    char extra[256]{};
+    std::snprintf(extra, sizeof(extra),
+                  "active_slots=%d,streaming=%d,bitrate_mbps=%.2f,gpus=%d",
+                  tel_.active_slots, tel_.streaming_slots, tel_.total_bitrate_mbps, tel_.gpu_count);
+    if (lv_diag_export_report(path, extra)) {
+        show_toast(lang_ == UiLang::Uk ? "Діагностику збережено (.lvdiag)" : "Diagnostics exported (.lvdiag)",
+                   now_ms, false);
+    } else {
+        show_toast(lang_ == UiLang::Uk ? "Помилка експорту діагностики" : "Diagnostics export failed",
+                   now_ms, true);
+    }
 }
 
 void SenderApp::assign_device_to_slot(int slot_idx, const std::string& device_id,
@@ -244,6 +338,10 @@ void SenderApp::handle_sdl_event(const SDL_Event& ev, uint64_t now_ms) {
 }
 
 void SenderApp::tick_and_render(uint64_t now_ms) {
+    // 0. Flight Recorder UI heartbeat (freeze detector > 250 ms) & async worker results
+    lv_diag_ui_heartbeat();
+    poll_async_results(now_ms);
+
     // 1. Update all 9 preview textures directly onto GPU
     for (int i = 0; i < LVS_MAX_SLOTS; ++i) {
 #if defined(_WIN32)
@@ -541,7 +639,7 @@ void SenderApp::render_single_tile(int slot_idx, ImVec2 p0, ImVec2 p1, bool is_s
         const float bw      = ImGui::CalcTextSize(add_lbl).x + 26.0f;
         ImGui::SetCursorScreenPos(ImVec2(cx - bw * 0.5f, cy - 2.0f));
         if (studio_pill_button("##add_cam", add_lbl, pal.btn_secondary_bg, pal.text_primary, &pal.border, 30.0f, bw)) {
-            refresh_hardware_lists();
+            request_hardware_refresh_async();
             popup_slot_ = slot_idx;
             ImGui::OpenPopup("##QuickAssignCamPopup");
         }
@@ -660,10 +758,13 @@ void SenderApp::render_cameras_and_slots_tab(const StudioPalette& pal, ImVec2 po
     ImGui::TextUnformatted(lang_ == UiLang::Uk ? "Фізичні камери та карти захвату" : "Physical Cameras & Capture Cards");
     if (fonts_.medium) ImGui::PopFont();
     ImGui::SameLine(left_w - 110.0f);
-    if (studio_pill_button("##refresh_hw", lang_ == UiLang::Uk ? "⟳ Оновити" : "⟳ Refresh",
-                           pal.btn_secondary_bg, pal.text_primary, &pal.border, 26.0f, 92.0f)) {
-        refresh_hardware_lists();
-        show_toast(lang_ == UiLang::Uk ? "Список пристроїв оновлено" : "Device list refreshed", now_ms);
+    const bool hw_busy = hw_refresh_in_flight_.load(std::memory_order_acquire);
+    if (studio_pill_button("##refresh_hw",
+                           hw_busy ? (lang_ == UiLang::Uk ? "⟳ Пошук..." : "⟳ Scanning...")
+                                   : (lang_ == UiLang::Uk ? "⟳ Оновити" : "⟳ Refresh"),
+                           pal.btn_secondary_bg, pal.text_primary, &pal.border, 26.0f, 92.0f) && !hw_busy) {
+        request_hardware_refresh_async();
+        show_toast(lang_ == UiLang::Uk ? "Оновлення списку пристроїв..." : "Refreshing device list...", now_ms);
     }
 
     bool show_vcam = (cfg_.show_virtual_cameras != 0);
@@ -673,7 +774,7 @@ void SenderApp::render_cameras_and_slots_tab(const StudioPalette& pal, ImVec2 po
     ImGui::SameLine();
     if (studio_toggle("##show_vcam", &show_vcam, pal)) {
         cfg_.show_virtual_cameras = show_vcam ? 1u : 0u;
-        refresh_hardware_lists();
+        request_hardware_refresh_async();
         if (!ephemeral_) (void)engine_.save_config();
     }
     ImGui::Separator();
@@ -1010,12 +1111,13 @@ void SenderApp::render_cameras_and_slots_tab(const StudioPalette& pal, ImVec2 po
             cfg_save_pending_ = true;
         }
         if (ImGui::IsItemDeactivatedAfterEdit()) persist_now = true;
+        const bool disc_busy = discovery_in_flight_.load(std::memory_order_acquire);
         if (studio_pill_button("##scan_rx",
-                               lang_ == UiLang::Uk ? "🔍 Знайти приймачі LanVid у мережі" : "🔍 Scan LAN Receivers",
-                               pal.accent_blue_bg, pal.accent_blue_text, nullptr, 26.0f)) {
-            LV_DiscoveredPeer peers[16]{};
-            const int np = lv_discovery_scan_peers(180, 0, peers, 16);
-            discovered_receivers_.assign(peers, peers + std::max(0, np));
+                               disc_busy
+                                   ? (lang_ == UiLang::Uk ? "🔍 Пошук у LAN..." : "🔍 Scanning LAN...")
+                                   : (lang_ == UiLang::Uk ? "🔍 Знайти приймачі LanVid у мережі" : "🔍 Scan LAN Receivers"),
+                               pal.accent_blue_bg, pal.accent_blue_text, nullptr, 26.0f) && !disc_busy) {
+            request_discovery_scan_async();
         }
         for (size_t pi = 0; pi < discovered_receivers_.size(); ++pi) {
             const auto& pr = discovered_receivers_[pi];
@@ -1046,7 +1148,6 @@ void SenderApp::render_cameras_and_slots_tab(const StudioPalette& pal, ImVec2 po
 }
 
 void SenderApp::render_telemetry_tab(const StudioPalette& pal, ImVec2 pos, ImVec2 size, uint64_t now_ms) {
-    (void)now_ms;
     const float pad = 16.0f;
     ImGui::SetCursorScreenPos(ImVec2(pos.x + pad, pos.y + pad));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f, 14.0f));
@@ -1084,9 +1185,60 @@ void SenderApp::render_telemetry_tab(const StudioPalette& pal, ImVec2 pos, ImVec
     draw_kpi(2, lang_ == UiLang::Uk ? "Макс. час GPU-кодера" : "Max GPU Encode Time", b2, s2, pal.accent_amber);
     draw_kpi(3, lang_ == UiLang::Uk ? "UDP пакетів відправлено" : "Total UDP Packets", b3, s3, pal.text_primary);
 
+    // Diagnostics Flight Recorder Bar (Status Indicator + Policy Toggle + .lvdiag Export)
+    const float diag_y = pos.y + pad + kpi_h + 12.0f;
+    const float diag_h = 52.0f;
+    ImGui::SetCursorScreenPos(ImVec2(pos.x + pad, diag_y));
+    ImGui::BeginChild("##DiagFlightRecorderCard", ImVec2(size.x - pad * 2.0f, diag_h), ImGuiChildFlags_Borders);
+    {
+        bool diag_enabled = (lv_diag_is_enabled_fast() != 0);
+        const LvDiagGlobalState* dst = lv_diag_state();
+        const uint64_t ev_cnt = (dst && dst->mmap_file)
+                                    ? lv_diag_atomic_load_u64_relaxed(&dst->mmap_file->header.write_seq)
+                                    : 0ULL;
+        const uint64_t frz_cnt = (dst && dst->mmap_file)
+                                     ? lv_diag_atomic_load_u64_relaxed(&dst->mmap_file->header.ui_freeze_count)
+                                     : 0ULL;
+
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(diag_enabled ? pal.accent_green_text : pal.text_muted,
+                           diag_enabled
+                               ? (lang_ == UiLang::Uk ? "● Діагностика АКТИВНА (подій: %llu, фрізів UI: %llu)"
+                                                      : "● Diagnostics ACTIVE (events: %llu, UI freezes: %llu)")
+                               : (lang_ == UiLang::Uk ? "○ Діагностика вимкнена (0 записів на диск)"
+                                                      : "○ Diagnostics OFF (0 disk writes)"),
+                           static_cast<unsigned long long>(ev_cnt),
+                           static_cast<unsigned long long>(frz_cnt));
+
+        ImGui::SameLine(0.0f, 18.0f);
+        if (studio_toggle("##diag_policy_tgl", &diag_enabled, pal)) {
+            (void)lv_diag_set_policy_enabled(diag_enabled ? 1 : 0);
+            show_toast(diag_enabled
+                           ? (lang_ == UiLang::Uk ? "Запис діагностики увімкнено" : "Diagnostics recording enabled")
+                           : (lang_ == UiLang::Uk ? "Запис діагностики вимкнено" : "Diagnostics recording disabled"),
+                       now_ms);
+        }
+
+        const char* exp_lbl = (lang_ == UiLang::Uk)
+                                  ? "Експортувати діагностику (.lvdiag)"
+                                  : "Export Diagnostics (.lvdiag)";
+        const float exp_w = ImGui::CalcTextSize(exp_lbl).x + 28.0f;
+        const float avail_right = ImGui::GetWindowContentRegionMax().x;
+        if (avail_right > exp_w + 16.0f) {
+            ImGui::SameLine(avail_right - exp_w);
+        } else {
+            ImGui::SameLine();
+        }
+        if (studio_pill_button("##export_lvdiag", exp_lbl, pal.accent_blue_bg, pal.accent_blue_text,
+                               &pal.accent_blue, 26.0f, exp_w)) {
+            export_diagnostics_report(now_ms);
+        }
+    }
+    ImGui::EndChild();
+
     // 9-Slot Live Studio Telemetry Table
-    const float tbl_y = pos.y + pad + kpi_h + 14.0f;
-    const float tbl_h = std::max(180.0f, size.y - (kpi_h + pad * 2.0f + 14.0f));
+    const float tbl_y = diag_y + diag_h + 12.0f;
+    const float tbl_h = std::max(160.0f, size.y - (kpi_h + diag_h + pad * 2.0f + 24.0f));
     ImGui::SetCursorScreenPos(ImVec2(pos.x + pad, tbl_y));
     ImGui::BeginChild("##TelTableCard", ImVec2(size.x - pad * 2.0f, tbl_h), ImGuiChildFlags_Borders);
 

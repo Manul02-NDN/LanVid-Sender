@@ -37,10 +37,21 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         const int y_st     = int(CVPixelBufferGetBytesPerRowOfPlane(img, 0));
         const int uv_st    = int(CVPixelBufferGetBytesPerRowOfPlane(img, 1));
         if (y_ptr && uv_ptr && w > 0 && h > 0) {
-            lvs::yuv::nv12_to_i420(y_ptr, y_st, uv_ptr, uv_st, w, h, self->frame);
-            const uint64_t ts_ns = static_cast<uint64_t>(
+            // Capture hardware CMSampleBuffer PTS aligned to monotonic nanoseconds BEFORE CPU YUV conversion
+            const uint64_t pre_mono_ns = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count());
+            uint64_t ts_ns = pre_mono_ns;
+            const CMTime pts      = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+            const CMTime host_now = CMClockGetTime(CMClockGetHostTimeClock());
+            if (CMTIME_IS_NUMERIC(pts) && CMTIME_IS_NUMERIC(host_now)) {
+                const double delta_sec = CMTimeGetSeconds(host_now) - CMTimeGetSeconds(pts);
+                if (delta_sec >= -0.5 && delta_sec <= 0.5) {
+                    const int64_t adj = static_cast<int64_t>(pre_mono_ns) - static_cast<int64_t>(delta_sec * 1e9);
+                    if (adj > 0LL) ts_ns = static_cast<uint64_t>(adj);
+                }
+            }
+            lvs::yuv::nv12_to_i420(y_ptr, y_st, uv_ptr, uv_st, w, h, self->frame);
             if (self->cb) self->cb(self->frame, ts_ns, "NV12", false);
         }
     }

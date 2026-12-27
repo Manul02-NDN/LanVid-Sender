@@ -1,6 +1,7 @@
 #include "core/sender_engine_impl.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -8,6 +9,7 @@
 #include <vector>
 
 #include "config/sender_config_store.hpp"
+#include "lanvid/lv_diag_flight_recorder.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -95,20 +97,146 @@ std::string query_primary_lan_ip() {
     return "127.0.0.1";
 }
 
+uint64_t steady_now_ms() noexcept {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+std::string lower_ascii_str(const std::string& s) {
+    std::string out = s;
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+bool is_low_tier_gpu_name(const std::string& name) {
+    const std::string nl = lower_ascii_str(name);
+    if (nl.empty()) return true;
+    return nl.find("intel") != std::string::npos ||
+           nl.find("uhd") != std::string::npos ||
+           nl.find("hd graphics") != std::string::npos ||
+           nl.find("iris") != std::string::npos ||
+           nl.find("llvmpipe") != std::string::npos ||
+           nl.find("swiftshader") != std::string::npos ||
+           nl.find("microsoft basic") != std::string::npos ||
+           nl.find("software") != std::string::npos;
+}
+
 }  // namespace
+
+bool detect_weak_hardware(std::string* out_reason) {
+    const uint32_t hw_threads = std::thread::hardware_concurrency();
+    if (hw_threads > 0u && hw_threads <= 4u) {
+        if (out_reason) *out_reason = "CPU <= 4 threads";
+        return true;
+    }
+#if defined(LVS_HAS_ULLC_TX)
+    const uint32_t gpu_cnt = ullc::UllcDesktopLiveTransmitter::vulkan_device_count();
+    if (gpu_cnt == 0u) {
+        if (out_reason) *out_reason = "No Vulkan GPU (CPU fallback)";
+        return true;
+    }
+    bool any_discrete = false;
+    for (uint32_t i = 0u; i < gpu_cnt; ++i) {
+        if (!is_low_tier_gpu_name(ullc::UllcDesktopLiveTransmitter::vulkan_device_name(i))) {
+            any_discrete = true;
+            break;
+        }
+    }
+    if (!any_discrete) {
+        if (out_reason) *out_reason = "Integrated / low-tier GPU only";
+        return true;
+    }
+#endif
+    return false;
+}
+
+int32_t compute_bounded_slot_encoder_threads(uint32_t active_slots, bool weak_hw_eco) noexcept {
+    const uint32_t hw_raw = std::thread::hardware_concurrency();
+    const uint32_t hw     = (hw_raw > 0u) ? hw_raw : 4u;
+    uint32_t budget       = std::clamp(hw, 4u, 16u);
+    if (hw <= 8u) {
+        budget = std::min(budget, hw);
+    }
+    if (weak_hw_eco) {
+        budget = std::min(budget, 4u);
+    }
+    const uint32_t slots = std::max(1u, active_slots);
+    // Cap per-slot workers to <= 4 so even dynamic slot additions never explode process threads
+    return static_cast<int32_t>(std::clamp(budget / slots, 1u, 4u));
+}
+
+// ==============================================================================
+// SlotLifecyclePool
+// ==============================================================================
+
+SlotLifecyclePool::SlotLifecyclePool(size_t worker_count) {
+    const size_t n = std::clamp<size_t>(worker_count, 1u, 4u);
+    workers_.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        workers_.emplace_back(&SlotLifecyclePool::worker_main, this);
+    }
+}
+
+SlotLifecyclePool::~SlotLifecyclePool() {
+    shutdown();
+}
+
+void SlotLifecyclePool::enqueue(SenderSlotCoordinator* slot) {
+    if (!slot) return;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stop_) return;
+        queue_.push_back(slot);
+    }
+    cv_.notify_one();
+}
+
+void SlotLifecyclePool::shutdown() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_ = true;
+    }
+    cv_.notify_all();
+    for (auto& w : workers_) {
+        if (w.joinable()) w.join();
+    }
+    workers_.clear();
+}
+
+void SlotLifecyclePool::worker_main() {
+    for (;;) {
+        SenderSlotCoordinator* slot = nullptr;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_.wait(lk, [&]() { return stop_ || !queue_.empty(); });
+            if (stop_ && queue_.empty()) return;
+            slot = queue_.front();
+            queue_.pop_front();
+        }
+        if (slot) {
+            slot->process_pending_requests();
+        }
+    }
+}
 
 // ==============================================================================
 // SenderSlotCoordinator
 // ==============================================================================
 //
-// Threading model (AppHang fix):
+// Threading model (AppHang fix + Bounded Thread Pool):
 //  * API callers (UI thread) only record the desired state under `req_mu_` and return at once.
-//  * One worker thread per slot owns `lifecycle_mu_` and performs every blocking operation
-//    (camera / WASAPI open & close, ULLC server and Vulkan TX setup & teardown).
+//  * A shared bounded 2-worker `SlotLifecyclePool` owns per-slot `lifecycle_mu_` during
+//    reconcile and performs every blocking operation (camera / WASAPI open & close, TX setup).
 //  * `status_snapshot()` reads `PublishedState` under the leaf `status_mu_` only; live encoder
 //    statistics are cached by the maintenance thread, so the UI never waits on a slow device.
 
-SenderSlotCoordinator::SenderSlotCoordinator(int slot_index) : slot_index_(slot_index) {
+SenderSlotCoordinator::SenderSlotCoordinator(int slot_index,
+                                             SlotLifecyclePool* pool,
+                                             const std::atomic<uint32_t>* configured_enabled_slots)
+    : slot_index_(slot_index),
+      lifecycle_pool_(pool),
+      configured_enabled_slots_(configured_enabled_slots) {
     lvs_default_slot_config(slot_index, &cfg_);
     cfg_         = normalize_config(slot_index, cfg_);
     desired_cfg_ = cfg_;
@@ -124,17 +252,10 @@ SenderSlotCoordinator::SenderSlotCoordinator(int slot_index) : slot_index_(slot_
         std::lock_guard<std::mutex> lk(lifecycle_mu_);
         publish_locked();
     }
-    worker_ = std::thread(&SenderSlotCoordinator::worker_loop, this);
 }
 
 SenderSlotCoordinator::~SenderSlotCoordinator() {
     stop_all();
-    {
-        std::lock_guard<std::mutex> lk(req_mu_);
-        quit_ = true;
-    }
-    req_cv_.notify_all();
-    if (worker_.joinable()) worker_.join();
 }
 
 LvsSlotConfig SenderSlotCoordinator::normalize_config(int slot_index, const LvsSlotConfig& in) {
@@ -193,6 +314,13 @@ LvsSlotConfig SenderSlotCoordinator::current_config() const {
     return desired_cfg_;
 }
 
+void SenderSlotCoordinator::schedule_work_locked() {
+    if (!queued_ && lifecycle_pool_) {
+        queued_ = true;
+        lifecycle_pool_->enqueue(this);
+    }
+}
+
 int SenderSlotCoordinator::apply_config(const LvsSlotConfig& next_in, bool engine_running) {
     const LvsSlotConfig next = normalize_config(slot_index_, next_in);
     {
@@ -200,8 +328,8 @@ int SenderSlotCoordinator::apply_config(const LvsSlotConfig& next_in, bool engin
         desired_cfg_           = next;
         desired_engine_active_ = engine_running;
         ++req_gen_;
+        schedule_work_locked();
     }
-    req_cv_.notify_all();
     return LVS_OK;
 }
 
@@ -213,8 +341,8 @@ int SenderSlotCoordinator::set_transmitting(bool transmitting) {
         if (!usable && transmitting) return LVS_ERR_NOT_RUNNING;
         pending_tx_req_ = transmitting ? 1 : 0;
         ++req_gen_;
+        schedule_work_locked();
     }
-    req_cv_.notify_all();
     return LVS_OK;
 }
 
@@ -224,8 +352,8 @@ void SenderSlotCoordinator::request_stop_all() {
         desired_engine_active_ = false;
         pending_tx_req_        = 0;
         ++req_gen_;
+        schedule_work_locked();
     }
-    req_cv_.notify_all();
 }
 
 void SenderSlotCoordinator::stop_all() {
@@ -244,13 +372,13 @@ bool SenderSlotCoordinator::wait_idle(int timeout_ms) {
     return idle_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), done);
 }
 
-void SenderSlotCoordinator::worker_loop() {
+void SenderSlotCoordinator::process_pending_requests() {
     std::unique_lock<std::mutex> lk(req_mu_);
     for (;;) {
-        req_cv_.wait(lk, [&]() { return quit_ || req_gen_ != done_gen_; });
         if (req_gen_ == done_gen_) {
-            if (quit_) break;
-            continue;
+            queued_ = false;
+            idle_cv_.notify_all();
+            return;
         }
         const uint64_t      gen    = req_gen_;
         const LvsSlotConfig next   = desired_cfg_;
@@ -323,6 +451,8 @@ void SenderSlotCoordinator::reconcile_locked(const LvsSlotConfig& next, bool eng
     }
     frame_w_.store(cfg_.width, std::memory_order_release);
     frame_h_.store(cfg_.height, std::memory_order_release);
+    frame_fps_.store(cfg_.fps, std::memory_order_release);
+    frame_on_air_kbps_.store(cfg_.on_air_kbps, std::memory_order_release);
     frame_rot_.store(cfg_.rotation_deg, std::memory_order_release);
     frame_mirror_.store(cfg_.mirror_horizontal != 0, std::memory_order_release);
     {
@@ -435,6 +565,8 @@ void SenderSlotCoordinator::stop_audio_locked() {
 
 void SenderSlotCoordinator::start_tx_locked() {
     transmitting_ = true;
+    LV_DIAG_RECORD(uint32_t(slot_index_ + 1), LV_DIAG_DOM_VIDEO_TX, LV_DIAG_EVT_LIFECYCLE,
+                   1, int64_t(cfg_.protocol_mode));
     if (cfg_.protocol_mode == LVS_PROTO_LVSP_PUSH) {
         start_lvsp_push_tx_locked();
     } else {
@@ -514,6 +646,8 @@ int SenderSlotCoordinator::force_keyframe() {
 
 void SenderSlotCoordinator::stop_tx_locked() {
     transmitting_ = false;
+    SharedNicPacer::instance().set_slot_active(slot_index_, false);
+    LV_DIAG_RECORD(uint32_t(slot_index_ + 1), LV_DIAG_DOM_VIDEO_TX, LV_DIAG_EVT_LIFECYCLE, 0, 0);
     // Destroying the control server joins its handler thread, which may be inside
     // `handle_ullc_start` waiting for `tx_data_mu_`: never hold `tx_data_mu_` here.
     active_ullc_srv_.store(nullptr, std::memory_order_release);
@@ -561,7 +695,8 @@ void SenderSlotCoordinator::stop_tx_locked() {
     if (old_tally) {
         lv_tally_intercom_destroy(old_tally);
     }
-    lvsp_tally_.store(0u, std::memory_order_relaxed);
+    tally_watchdog_.reset();
+    last_ullc_ctrl_rx_ = 0ULL;
     {
         std::lock_guard<std::mutex> mlk(meta_mu_);
         active_rx_ip_.clear();
@@ -575,23 +710,41 @@ void SenderSlotCoordinator::start_lvsp_push_tx_locked() {
     const char* dst_ip = (cfg_.dest_ip[0] != '\0') ? cfg_.dest_ip : "127.0.0.1";
     const uint16_t dst_port = (cfg_.dest_port > 0) ? cfg_.dest_port : 5006u;
 
+    // Register slot in SharedNicPacer first so active_slot_count & phase offset include this slot.
+    SharedNicPacer::instance().set_slot_active(slot_index_, true);
+    const uint32_t cfg_enabled = configured_enabled_slots_
+                                     ? configured_enabled_slots_->load(std::memory_order_acquire)
+                                     : 1u;
+    const uint32_t active_cnt = std::max({1u, cfg_enabled, SharedNicPacer::instance().active_slot_count()});
+
+    // Canonical distinct LVSP stream_id in 1..127 (slot_index + 1 = 1..9)
+    const uint16_t lvsp_stream_id = static_cast<uint16_t>(std::clamp(slot_index_ + 1, 1, 127));
+    stream_id_                    = lvsp_stream_id;
+    {
+        std::lock_guard<std::mutex> lk(live_mu_);
+        live_.stream_id = lvsp_stream_id;
+    }
+
     LV_SenderConfig sc{};
     lv_sdk_sender_config_default(&sc);
     copy_cstr(sc.dest_ip, sizeof(sc.dest_ip), dst_ip);
-    sc.dest_port     = dst_port;
-    sc.width         = cfg_.width;
-    sc.height        = cfg_.height;
-    sc.fps           = double(cfg_.fps);
-    sc.quality       = 86;
-    sc.fec_group_size = 6;
+    sc.dest_port        = dst_port;
+    sc.width            = cfg_.width;
+    sc.height           = cfg_.height;
+    sc.fps              = double(cfg_.fps);
+    sc.quality          = 86;
+    sc.fec_group_size   = 6;
     sc.adaptive_quality = 1;
-    sc.bitrate_kbps  = cfg_.on_air_kbps;
-    sc.codec         = (cfg_.lvsp_codec == LVS_CODEC_H265)   ? LV_CODEC_H265
-                     : (cfg_.lvsp_codec == LVS_CODEC_H264)   ? LV_CODEC_H264
-                                                             : LV_CODEC_LANVID_DCT;
+    sc.bitrate_kbps     = cfg_.on_air_kbps;
+    sc.threads          = compute_bounded_slot_encoder_threads(active_cnt, weak_hw_eco_.load(std::memory_order_acquire));
+    sc.pace_mbps        = SharedNicPacer::instance().recommended_slot_pace_mbps(cfg_.on_air_kbps);
+    sc.codec            = (cfg_.lvsp_codec == LVS_CODEC_H265) ? LV_CODEC_H265
+                        : (cfg_.lvsp_codec == LVS_CODEC_H264) ? LV_CODEC_H264
+                                                              : LV_CODEC_LANVID_DCT;
 
     LvSenderHandle* tx = lv_sender_create();
     if (tx) {
+        (void)lv_sender_set_stream_id(tx, lvsp_stream_id);
         (void)lv_sender_set_network_interfaces(
             tx,
             lc.primary_nic.empty() ? nullptr : lc.primary_nic.c_str(),
@@ -599,10 +752,12 @@ void SenderSlotCoordinator::start_lvsp_push_tx_locked() {
         if (lv_sdk_sender_start(tx, &sc) != LV_OK) {
             lv_sender_destroy(tx);
             tx = nullptr;
+        } else {
+            (void)lv_sender_set_stream_id(tx, lvsp_stream_id);
         }
     }
 
-    LvTallyIntercomHandle* tally = lv_tally_intercom_create_camera(dst_ip, 5022u, stream_id_, cfg_.camera_name);
+    LvTallyIntercomHandle* tally = lv_tally_intercom_create_camera(dst_ip, 5022u, lvsp_stream_id, cfg_.camera_name);
     if (tally) {
         lv_camera_set_tally_callback(tally, &SenderSlotCoordinator::lvsp_tally_cb, this);
         lv_tally_intercom_update_camera_telemetry(tally, 100u, 36);
@@ -681,7 +836,13 @@ void SenderSlotCoordinator::ullc_on_color_ctrl_cb(const LV_UllcCameraColorCtrlCm
 }
 void SenderSlotCoordinator::lvsp_tally_cb(const LV_TallyState* st, void* ud) {
     if (!st || !ud) return;
-    static_cast<SenderSlotCoordinator*>(ud)->lvsp_tally_.store(st->tally_state, std::memory_order_relaxed);
+    auto* self = static_cast<SenderSlotCoordinator*>(ud);
+    const uint64_t now_ms = steady_now_ms();
+    if (self->tally_watchdog_.on_update(st->tally_state, now_ms)) {
+        LV_DIAG_COUNTER_INC(LV_DIAG_CTR_TALLY_CHANGES);
+        LV_DIAG_RECORD(uint32_t(self->slot_index_ + 1), LV_DIAG_DOM_TALLY, LV_DIAG_EVT_TALLY_CHANGE,
+                       int64_t(st->tally_state), 0);
+    }
 }
 
 int SenderSlotCoordinator::handle_ullc_start(const LV_UllcStartCmd& cmd, LV_UllcStartAck& out_ack) {
@@ -716,12 +877,13 @@ int SenderSlotCoordinator::handle_ullc_start(const LV_UllcStartCmd& cmd, LV_Ullc
 
     const int32_t gpu = choose_balanced_gpu_index(slot_index_, c.gpu_device_index);
     assigned_gpu_.store(gpu, std::memory_order_relaxed);
+    const bool eco_mode = weak_hw_eco_.load(std::memory_order_acquire);
 
     ullc::DesktopLiveTxConfig tcfg{};
     tcfg.dst_ipv4             = cmd.rx_ipv4;
     tcfg.dst_port             = cmd.rx_udp_port;
     tcfg.stream_id            = cmd.stream_id ? cmd.stream_id : lc.stream_id;
-    tcfg.width                = (c.width <= 1280 || (cmd.width > 0 && cmd.width <= 1280)) ? 1280u : 1920u;
+    tcfg.width                = (eco_mode || c.width <= 1280 || (cmd.width > 0 && cmd.width <= 1280)) ? 1280u : 1920u;
     tcfg.height               = (tcfg.width == 1280u) ? 720u : 1080u;
     tcfg.target_fps           = (cmd.fps >= 15u && cmd.fps <= 60u) ? cmd.fps : uint32_t(std::clamp(c.fps, 15, 60));
     tcfg.on_air_kbps          = (cmd.on_air_kbps >= 3000u) ? cmd.on_air_kbps : c.on_air_kbps;
@@ -730,7 +892,7 @@ int SenderSlotCoordinator::handle_ullc_start(const LV_UllcStartCmd& cmd, LV_Ullc
     tcfg.initial_tally_on_air = (cmd.initial_tally >= 2u) ? 1u : 0u;
     tcfg.initial_epoch_id     = 1u;
     tcfg.enable_warm_standby  = false;
-    tcfg.preview_half_cadence = (tcfg.target_fps > 30u);
+    tcfg.preview_half_cadence = (eco_mode || tcfg.target_fps > 30u);
     tcfg.gpu_device_index     = (gpu >= 0) ? uint32_t(gpu) : 0u;
 
     // Vulkan / CPU encoder bring-up is slow: do it without holding any lock.
@@ -738,12 +900,22 @@ int SenderSlotCoordinator::handle_ullc_start(const LV_UllcStartCmd& cmd, LV_Ullc
     if (!tx->start(tcfg)) {
         return -1;
     }
+    if (eco_mode) {
+        // Weak-HW Eco Profile: enable thermal_eco_me (1/8 probe + reduced bandwidth)
+        tx->set_thermal_status(3);
+    }
+    SharedNicPacer::instance().set_slot_active(slot_index_, true);
+    const uint8_t init_tally = static_cast<uint8_t>((cmd.initial_tally >= 2u) ? LVS_TALLY_PROGRAM
+                                                  : (cmd.initial_tally == 1u) ? LVS_TALLY_PREVIEW
+                                                                              : LVS_TALLY_STANDBY);
+    (void)tally_watchdog_.on_update(init_tally, steady_now_ms());
+    last_ullc_ctrl_rx_ = 0ULL;
 
     out_ack.status              = 0;
     out_ack.stream_id           = tcfg.stream_id;
     out_ack.canonical_ctrl_port = tx->canonical_ctrl_port();
     out_ack.epoch_id            = 1u;
-    out_ack.thermal_level       = 0u;
+    out_ack.thermal_level       = eco_mode ? 3u : 0u;
     out_ack.sensor_fps_x10      = static_cast<uint16_t>(tcfg.target_fps * 10u);
     out_ack.t_hal_p50_us        = 2500u;
     copy_cstr(out_ack.camera_uuid, sizeof(out_ack.camera_uuid), lc.camera_uuid.c_str());
@@ -759,10 +931,17 @@ int SenderSlotCoordinator::handle_ullc_start(const LV_UllcStartCmd& cmd, LV_Ullc
         asc.width     = 320;
         asc.height    = 180;
         asc.fps       = 15.0;
+        asc.threads   = 1;
+        asc.pace_mbps = 25.0;
         audio_tx = lv_sender_create();
-        if (audio_tx && lv_sdk_sender_start(audio_tx, &asc) != LV_OK) {
-            lv_sender_destroy(audio_tx);
-            audio_tx = nullptr;
+        if (audio_tx) {
+            (void)lv_sender_set_stream_id(audio_tx, tcfg.stream_id);
+            if (lv_sdk_sender_start(audio_tx, &asc) != LV_OK) {
+                lv_sender_destroy(audio_tx);
+                audio_tx = nullptr;
+            } else {
+                (void)lv_sender_set_stream_id(audio_tx, tcfg.stream_id);
+            }
         }
     }
 
@@ -825,6 +1004,9 @@ void SenderSlotCoordinator::handle_ullc_reconfig(const LV_UllcReconfigCmd& cmd) 
 void SenderSlotCoordinator::handle_ullc_stop(const LV_UllcStopCmd& cmd) {
     (void)cmd;
 #if defined(LVS_HAS_ULLC_TX)
+    SharedNicPacer::instance().set_slot_active(slot_index_, false);
+    tally_watchdog_.reset();
+    last_ullc_ctrl_rx_ = 0ULL;
     std::unique_ptr<ullc::UllcDesktopLiveTransmitter> prev_tx;
     LvSenderHandle* prev_audio = nullptr;
     uint64_t        gen        = 0;
@@ -936,7 +1118,9 @@ void SenderSlotCoordinator::on_captured_video_frame(const yuv::PlanarI420Frame& 
                                                     bool is_reconnecting_slate) {
     if (raw_frame.width <= 0 || raw_frame.height <= 0) return;
 
-    if (!is_reconnecting_slate) {
+    if (is_reconnecting_slate) {
+        LV_DIAG_COUNTER_INC(LV_DIAG_CTR_VIDEO_DROPS);
+    } else {
         frames_captured_.fetch_add(1, std::memory_order_relaxed);
         cap_w_.store(raw_frame.width, std::memory_order_relaxed);
         cap_h_.store(raw_frame.height, std::memory_order_relaxed);
@@ -952,6 +1136,18 @@ void SenderSlotCoordinator::on_captured_video_frame(const yuv::PlanarI420Frame& 
         std::lock_guard<std::mutex> mlk(meta_mu_);
         cap_fmt_label_ = fmt_label ? fmt_label : "NV12";
     }
+
+    // Compute real frame duration from consecutive hardware PTS timestamps
+    const int32_t target_fps       = std::max(10, frame_fps_.load(std::memory_order_relaxed));
+    const uint64_t nom_dur_ns      = 1'000'000'000ULL / static_cast<uint64_t>(target_fps);
+    uint64_t       frame_dur_ns    = nom_dur_ns;
+    if (last_cap_ts_ns_ > 0ULL && ts_ns > last_cap_ts_ns_) {
+        const uint64_t delta = ts_ns - last_cap_ts_ns_;
+        if (delta >= 4'000'000ULL && delta <= 100'000'000ULL) {
+            frame_dur_ns = delta;
+        }
+    }
+    last_cap_ts_ns_ = ts_ns;
 
     // Frame-path parameters come from atomics published by the slot worker, never from `cfg_`.
     int target_w        = frame_w_.load(std::memory_order_acquire);
@@ -976,6 +1172,23 @@ void SenderSlotCoordinator::on_captured_video_frame(const yuv::PlanarI420Frame& 
         preview_mailbox_.publish_from_i420(scaled_work_, ts_ns, 960);
     }
 
+    // Inter-slot SharedNicPacer TDMA phase stagger & aggregate NIC burst cap when > 1 slot active
+    const uint32_t on_air_kbps = std::max<uint32_t>(2000u, frame_on_air_kbps_.load(std::memory_order_relaxed));
+    const uint64_t est_bytes   = std::max<uint64_t>(4096ULL, (uint64_t(on_air_kbps) * 125ULL) / uint64_t(target_fps));
+    const uint64_t pace_wait_us =
+        SharedNicPacer::instance().pace_frame(slot_index_, est_bytes, frame_dur_ns / 1000ULL);
+    if (pace_wait_us > 1000ULL) {
+        LV_DIAG_RECORD(uint32_t(slot_index_ + 1), LV_DIAG_DOM_VIDEO_TX, LV_DIAG_EVT_SYNC_HORIZON,
+                       int64_t(pace_wait_us), int64_t(est_bytes));
+    }
+
+    const uint64_t now_mono_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    const int64_t t_hal_ns = (now_mono_ns >= ts_ns)
+                                 ? std::min<int64_t>(static_cast<int64_t>(now_mono_ns - ts_ns), 100'000'000LL)
+                                 : 0LL;
+
     std::lock_guard<std::mutex> tlk(tx_data_mu_);
 #if defined(LVS_HAS_ULLC_TX)
     if (ullc_tx_ && ullc_tx_->is_running()) {
@@ -985,9 +1198,10 @@ void SenderSlotCoordinator::on_captured_video_frame(const yuv::PlanarI420Frame& 
             scaled_work_.width / 2, 1,
             scaled_work_.width, scaled_work_.height,
             static_cast<int64_t>(ts_ns),
-            8'333'333LL,
-            2'500'000LL,
-            static_cast<int64_t>(ts_ns));
+            static_cast<int64_t>(frame_dur_ns),
+            t_hal_ns,
+            static_cast<int64_t>(now_mono_ns));
+        LV_DIAG_COUNTER_INC(LV_DIAG_CTR_VIDEO_FRAMES_TX);
     }
 #endif
     if (lvsp_tx_) {
@@ -1002,6 +1216,7 @@ void SenderSlotCoordinator::on_captured_video_frame(const yuv::PlanarI420Frame& 
         planes.pixel_format    = LV_PIXEL_FORMAT_I420;
         const uint32_t ts_us   = static_cast<uint32_t>((ts_ns / 1000ULL) & 0xFFFFFFFFULL);
         (void)lv_sender_push_yuv_planes(lvsp_tx_, &planes, scaled_work_.width, scaled_work_.height, ts_us);
+        LV_DIAG_COUNTER_INC(LV_DIAG_CTR_VIDEO_FRAMES_TX);
     }
 }
 
@@ -1037,10 +1252,26 @@ void SenderSlotCoordinator::tick_maintenance(uint64_t now_ms) {
         if (ullc_tx_ && ullc_tx_->is_running()) {
             ullc_tx_->notify_lvsp_keepalive();
             const auto ust = ullc_tx_->stats();
-            ullc_tally        = ust.last_tally_on_air ? 2u : 1u;
+            const uint64_t ctrl_rx_total = ust.ctrl_cs6_rx + ust.ctrl_dscp48_rx;
+            if (ctrl_rx_total > last_ullc_ctrl_rx_) {
+                last_ullc_ctrl_rx_ = ctrl_rx_total;
+                const uint8_t rx_tally = static_cast<uint8_t>(ust.last_tally_on_air ? LVS_TALLY_PROGRAM : LVS_TALLY_PREVIEW);
+                if (tally_watchdog_.on_update(rx_tally, now_ms)) {
+                    LV_DIAG_COUNTER_INC(LV_DIAG_CTR_TALLY_CHANGES);
+                    LV_DIAG_RECORD(uint32_t(slot_index_ + 1), LV_DIAG_DOM_TALLY, LV_DIAG_EVT_TALLY_CHANGE,
+                                   int64_t(rx_tally), 1);
+                }
+            }
+            bool wd_tripped = false;
+            ullc_tally = tally_watchdog_.evaluate(now_ms, &wd_tripped);
+            if (wd_tripped) {
+                LV_DIAG_COUNTER_INC(LV_DIAG_CTR_TALLY_WATCHDOGS);
+                LV_DIAG_RECORD(uint32_t(slot_index_ + 1), LV_DIAG_DOM_TALLY, LV_DIAG_EVT_TALLY_WATCHDOG,
+                               int64_t(TallyWatchdog::kDefaultTimeoutMs), 1);
+            }
             ep.stream_id      = live_config().stream_id;
             ep.epoch_id       = ust.active_epoch_id ? ust.active_epoch_id : 1u;
-            ep.thermal_level  = 0u;
+            ep.thermal_level  = weak_hw_eco_.load(std::memory_order_relaxed) ? 3u : 0u;
             ep.width          = ust.active_width;
             ep.height         = ust.active_height;
             ep.fx_q4          = 1400u * 16u;
@@ -1053,7 +1284,7 @@ void SenderSlotCoordinator::tick_maintenance(uint64_t now_ms) {
 
             tc.active_wire_tx = true;
             tc.gpu_active     = ust.vulkan_active ? 1u : 0u;
-            tc.tally_state    = static_cast<uint8_t>(ust.last_tally_on_air ? LVS_TALLY_PROGRAM : LVS_TALLY_PREVIEW);
+            tc.tally_state    = ullc_tally;
             tc.encode_width   = int32_t(ust.active_width);
             tc.encode_height  = int32_t(ust.active_height);
             tc.encode_fps     = float(ust.active_fps);
@@ -1076,9 +1307,16 @@ void SenderSlotCoordinator::tick_maintenance(uint64_t now_ms) {
         if (lvsp_tx_) {
             LV_StreamStats lvs{};
             if (lv_sender_get_stream_stats(lvsp_tx_, &lvs) == LV_OK) {
+                bool wd_tripped = false;
+                const uint8_t resolved_tally = tally_watchdog_.evaluate(now_ms, &wd_tripped);
+                if (wd_tripped) {
+                    LV_DIAG_COUNTER_INC(LV_DIAG_CTR_TALLY_WATCHDOGS);
+                    LV_DIAG_RECORD(uint32_t(slot_index_ + 1), LV_DIAG_DOM_TALLY, LV_DIAG_EVT_TALLY_WATCHDOG,
+                                   int64_t(TallyWatchdog::kDefaultTimeoutMs), 0);
+                }
                 tc.active_wire_tx = (lvs.frames_total > 0);
                 tc.gpu_active     = (lvs.codec_is_hardware != 0) ? 1u : 0u;
-                tc.tally_state    = lvsp_tally_.load(std::memory_order_relaxed);
+                tc.tally_state    = resolved_tally;
                 tc.encode_fps     = float(lvs.fps);
                 tc.bitrate_mbps   = float(lvs.bitrate_mbps);
                 tc.encode_ms      = float(lvs.encode_ms);
@@ -1212,13 +1450,23 @@ LvsSlotStatus SenderSlotCoordinator::status_snapshot() const {
 SenderEngineImpl::SenderEngineImpl() {
     (void)lv_init();
     lvs_default_engine_config(&cfg_);
+    const bool eco = detect_weak_hardware();
+    weak_hw_eco_.store(eco, std::memory_order_release);
+    lifecycle_pool_ = std::make_unique<SlotLifecyclePool>(2u);
     for (int i = 0; i < LVS_MAX_SLOTS; ++i) {
-        slots_[size_t(i)] = std::make_unique<SenderSlotCoordinator>(i);
+        slots_[size_t(i)] = std::make_unique<SenderSlotCoordinator>(
+            i, lifecycle_pool_.get(), &configured_enabled_slots_);
+        slots_[size_t(i)]->set_weak_hw_eco(eco);
     }
 }
 
 SenderEngineImpl::~SenderEngineImpl() {
     stop();
+    for (auto& sl : slots_) sl.reset();
+    if (lifecycle_pool_) {
+        lifecycle_pool_->shutdown();
+        lifecycle_pool_.reset();
+    }
 }
 
 int SenderEngineImpl::start(const LvsEngineConfig& cfg) {
@@ -1249,6 +1497,14 @@ int SenderEngineImpl::start(const LvsEngineConfig& cfg) {
         cached_gpu_count_ = gcnt;
         cached_gpu_name_  = gname;
     }
+
+    uint32_t enabled_cnt = 0u;
+    for (int i = 0; i < LVS_MAX_SLOTS; ++i) {
+        if (cfg.slots[i].enabled && cfg.slots[i].video_device_id[0] != '\0') {
+            ++enabled_cnt;
+        }
+    }
+    configured_enabled_slots_.store(std::max(1u, enabled_cnt), std::memory_order_release);
 
     for (int i = 0; i < LVS_MAX_SLOTS; ++i) {
         slots_[size_t(i)]->set_network_interfaces(
@@ -1298,6 +1554,13 @@ int SenderEngineImpl::configure_slot(int slot_idx, const LvsSlotConfig& cfg) {
     {
         std::lock_guard<std::mutex> lk(cfg_mu_);
         cfg_.slots[slot_idx] = cfg;
+        uint32_t enabled_cnt = 0u;
+        for (int i = 0; i < LVS_MAX_SLOTS; ++i) {
+            if (cfg_.slots[i].enabled && cfg_.slots[i].video_device_id[0] != '\0') {
+                ++enabled_cnt;
+            }
+        }
+        configured_enabled_slots_.store(std::max(1u, enabled_cnt), std::memory_order_release);
     }
     return slots_[size_t(slot_idx)]->apply_config(cfg, running_.load(std::memory_order_acquire));
 }
