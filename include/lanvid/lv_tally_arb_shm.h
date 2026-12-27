@@ -58,10 +58,13 @@ extern "C" {
 #define LV_TALLY_SHM_NAME_POSIX         "/LanVidTallyArb_v1"
 
 #define LV_TALLY_ARB_MAGIC              0x31564252414C544CULL /* "LTLARBV1" */
-#define LV_TALLY_ARB_VERSION            2u
+#define LV_TALLY_ARB_VERSION            3u
 #define LV_TALLY_MAX_STREAMS            32u
 #define LV_TALLY_VCAM_FLAG_OBS_ONLY     0x80u /* Bit7 on CTRL_VCAM: pulled ONLY by obs64.exe */
 #define LV_TALLY_REC_SYNC_FLAG          0x40u /* Optional REC trigger bit */
+
+#define LV_PROFILE_STAGE_ULL            0u /* Live Stage / IMAG (<= 20 ms, zero lookahead) */
+#define LV_PROFILE_BROADCAST_HQ         1u /* Broadcast HQ (<= 100 ms, 1-frame lookahead + Micro-ARQ + FP16 post) */
 
 #define LV_TALLY_STALE_TIMEOUT_NS       1500000000ULL /* 1500 ms */
 #define LV_TALLY_VCAM_PULL_TIMEOUT_NS    600000000ULL /*  600 ms */
@@ -108,11 +111,15 @@ typedef struct LvTallyArbShm {
     uint32_t              reserved;
     LvTallyStreamSlot     streams[LV_TALLY_MAX_STREAMS];
     LvTallyControllerSlot controllers[LV_TALLY_CTRL_COUNT];
+    /* v3 Auto A/V Lip-Sync telemetry (per-slot effective glass/network/post video delay in us) */
+    uint64_t              video_delay_heartbeat_ns;
+    uint32_t              effective_video_delay_us[LV_TALLY_MAX_STREAMS];
+    uint8_t               video_profile_mode[LV_TALLY_MAX_STREAMS]; /* 0=STAGE_ULL, 1=BROADCAST_HQ */
 } LvTallyArbShm;
 
 LV_TALLY_STATIC_ASSERT(sizeof(LvTallyStreamSlot)     == 8u,   lv_tally_stream_slot_8b);
 LV_TALLY_STATIC_ASSERT(sizeof(LvTallyControllerSlot) == 56u,  lv_tally_controller_slot_56b);
-LV_TALLY_STATIC_ASSERT(sizeof(LvTallyArbShm)         == 568u, lv_tally_arb_shm_568b);
+LV_TALLY_STATIC_ASSERT(sizeof(LvTallyArbShm)         == 736u, lv_tally_arb_shm_736b);
 
 /* ---- Atomic & SeqLock Primitives ---- */
 
@@ -188,6 +195,9 @@ LV_TALLY_INLINE int lv_tally_arb_open(LvTallyArbHandle* h, int create_if_missing
         h->map_handle = NULL;
         return 0;
     }
+#elif defined(__ANDROID__)
+    (void)create_if_missing;
+    return 0;
 #else
     {
         int flags = create_if_missing ? (O_RDWR | O_CREAT) : O_RDWR;
@@ -297,6 +307,48 @@ LV_TALLY_INLINE void lv_tally_arb_write_controller(LvTallyArbShm* shm,
 
     lv_tally_fence_release();
     lv_tally_atomic_store_u64_rel(&shm->seq, seq + 2ULL);
+}
+
+LV_TALLY_INLINE void lv_tally_arb_write_video_delay(LvTallyArbShm* shm,
+                                                    uint32_t slot_idx,
+                                                    uint32_t delay_us,
+                                                    uint8_t profile_mode,
+                                                    uint64_t heartbeat_ns) {
+    uint64_t seq;
+    if (!shm || slot_idx >= LV_TALLY_MAX_STREAMS) return;
+    seq = lv_tally_atomic_load_u64_acq(&shm->seq);
+    if ((seq & 1ULL) != 0ULL) {
+        ++seq;
+    }
+    lv_tally_atomic_store_u64_rel(&shm->seq, seq + 1ULL);
+    lv_tally_fence_release();
+
+    shm->effective_video_delay_us[slot_idx] = (delay_us > 120000u) ? 120000u : delay_us;
+    shm->video_profile_mode[slot_idx] = (profile_mode != 0u) ? (uint8_t)LV_PROFILE_BROADCAST_HQ : (uint8_t)LV_PROFILE_STAGE_ULL;
+    shm->video_delay_heartbeat_ns = heartbeat_ns;
+
+    lv_tally_fence_release();
+    lv_tally_atomic_store_u64_rel(&shm->seq, seq + 2ULL);
+}
+
+LV_TALLY_INLINE uint32_t lv_tally_arb_resolve_pgm_video_delay_us(const LvTallyArbShm* snap,
+                                                                 uint64_t now_ns) {
+    uint32_t i;
+    uint32_t max_pgm_us = 0u;
+    uint32_t max_any_us = 0u;
+    if (!snap || snap->video_delay_heartbeat_ns == 0ULL) return 0u;
+    if (now_ns > snap->video_delay_heartbeat_ns &&
+        (now_ns - snap->video_delay_heartbeat_ns) > LV_TALLY_STALE_TIMEOUT_NS) {
+        return 0u;
+    }
+    for (i = 0u; i < LV_TALLY_MAX_STREAMS; ++i) {
+        uint32_t d = snap->effective_video_delay_us[i];
+        if (d > max_any_us) max_any_us = d;
+        if (d > 0u && lv_tally_arb_resolve_stream(snap, i, now_ns) == (uint8_t)LV_TALLY_PROGRAM) {
+            if (d > max_pgm_us) max_pgm_us = d;
+        }
+    }
+    return (max_pgm_us > 0u) ? max_pgm_us : max_any_us;
 }
 
 /* ---- Deterministic Multi-Controller Tally Resolver (OBS Supremacy) ---- */
