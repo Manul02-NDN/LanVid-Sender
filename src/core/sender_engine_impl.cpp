@@ -122,9 +122,40 @@ bool is_low_tier_gpu_name(const std::string& name) {
            nl.find("software") != std::string::npos;
 }
 
+uint64_t query_total_ram_mb() noexcept {
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (::GlobalMemoryStatusEx(&ms)) {
+        return static_cast<uint64_t>(ms.ullTotalPhys / (1024ull * 1024ull));
+    }
+#endif
+    return 0ull;
+}
+
+bool is_low_spec_tier_host() noexcept {
+    const uint32_t hw = std::thread::hardware_concurrency();
+    const uint64_t ram_mb = query_total_ram_mb();
+    return (hw > 0u && hw <= 2u) || (ram_mb > 0ull && ram_mb <= 4608ull);
+}
+
+bool has_hw_mft_video_encoder() noexcept {
+    char* json = lv_get_supported_codecs();
+    if (!json) return false;
+    const std::string s(json);
+    lv_free_string(json);
+    // Check for any hardware H.264/H.265 encoder reported by MFTEnumEx / VideoToolbox / MediaCodec.
+    return s.find("\"encoder_hardware\":true") != std::string::npos ||
+           s.find("\"encoder_hardware\": true") != std::string::npos;
+}
+
 }  // namespace
 
 bool detect_weak_hardware(std::string* out_reason) {
+    if (is_low_spec_tier_host()) {
+        if (out_reason) *out_reason = "Low-Spec UMA Tier (<=2C or <=4.5GB RAM)";
+        return true;
+    }
     const uint32_t hw_threads = std::thread::hardware_concurrency();
     if (hw_threads > 0u && hw_threads <= 4u) {
         if (out_reason) *out_reason = "CPU <= 4 threads";
@@ -154,6 +185,11 @@ bool detect_weak_hardware(std::string* out_reason) {
 int32_t compute_bounded_slot_encoder_threads(uint32_t active_slots, bool weak_hw_eco) noexcept {
     const uint32_t hw_raw = std::thread::hardware_concurrency();
     const uint32_t hw     = (hw_raw > 0u) ? hw_raw : 4u;
+    if (is_low_spec_tier_host()) {
+        const uint32_t cap = (hw <= 1u) ? 1u : 2u;
+        const uint32_t slots = std::max(1u, active_slots);
+        return static_cast<int32_t>(std::clamp(cap / slots, 1u, 2u));
+    }
     uint32_t budget       = std::clamp(hw, 4u, 16u);
     if (hw <= 8u) {
         budget = std::min(budget, hw);
@@ -748,6 +784,19 @@ void SenderSlotCoordinator::start_lvsp_push_tx_locked() {
                         : (cfg_.lvsp_codec == LVS_CODEC_H264) ? LV_CODEC_H264
                                                               : LV_CODEC_LANVID_DCT;
 
+    // Direct NV12 -> Low-Spec SSE4.2 DCT fallback when Vulkan == 0 && HW MFT == 0 (or Low-Spec UMA Tier):
+    // avoids 100% CPU software H.264/HEVC MFT stalls while preserving Paced Micro-ARQ & 3-state Tally.
+    if (sc.codec != LV_CODEC_LANVID_DCT) {
+        uint32_t vk_cnt = 0u;
+#if defined(LVS_HAS_ULLC_TX)
+        vk_cnt = ullc::UllcDesktopLiveTransmitter::vulkan_device_count();
+#endif
+        const bool hw_mft = has_hw_mft_video_encoder();
+        if (!hw_mft && (vk_cnt == 0u || is_low_spec_tier_host())) {
+            sc.codec = LV_CODEC_LANVID_DCT;
+        }
+    }
+
     LvSenderHandle* tx = lv_sender_create();
     if (tx) {
         (void)lv_sender_set_pipeline_profile(tx, cfg_.pipeline_profile);
@@ -800,7 +849,8 @@ void SenderSlotCoordinator::start_ullc_standby_server_locked() {
                                    ? cfg_.preferred_lvsp_port
                                    : static_cast<uint16_t>(5029 + slot_index_);
 #if defined(LVS_HAS_ULLC_TX)
-    const char* codecs = "ullc12.2,hevc,h264";
+    const uint32_t vk_cnt = ullc::UllcDesktopLiveTransmitter::vulkan_device_count();
+    const char* codecs = (vk_cnt > 0u) ? "ullc12.2,hevc,h264" : "dct,h264,hevc";
 #else
     const char* codecs = "hevc,h264,dct";
 #endif
