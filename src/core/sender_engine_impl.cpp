@@ -578,13 +578,19 @@ void SenderSlotCoordinator::apply_live_bitrate_locked(const LvsSlotConfig& old_c
     const bool kbps_changed = old_cfg.on_air_kbps != cfg_.on_air_kbps ||
                               old_cfg.preview_kbps != cfg_.preview_kbps ||
                               old_cfg.auto_tally_bitrate != cfg_.auto_tally_bitrate;
-    if (!kbps_changed) return;
+    const bool prof_changed = old_cfg.pipeline_profile != cfg_.pipeline_profile;
+    if (!kbps_changed && !prof_changed) return;
     std::lock_guard<std::mutex> tlk(tx_data_mu_);
     if (lvsp_tx_) {
-        (void)lv_sender_set_bitrate(lvsp_tx_, cfg_.on_air_kbps);
+        if (prof_changed) {
+            (void)lv_sender_set_pipeline_profile(lvsp_tx_, cfg_.pipeline_profile);
+        }
+        if (kbps_changed) {
+            (void)lv_sender_set_bitrate(lvsp_tx_, cfg_.on_air_kbps);
+        }
     }
 #if defined(LVS_HAS_ULLC_TX)
-    if (ullc_tx_ && ullc_tx_->is_running()) {
+    if (kbps_changed && ullc_tx_ && ullc_tx_->is_running()) {
         const auto ust = ullc_tx_->stats();
         (void)ullc_tx_->reconfigure(cfg_.on_air_kbps, cfg_.preview_kbps, cfg_.auto_tally_bitrate != 0,
                                     ust.active_width, ust.active_height, 0u);
@@ -744,6 +750,7 @@ void SenderSlotCoordinator::start_lvsp_push_tx_locked() {
 
     LvSenderHandle* tx = lv_sender_create();
     if (tx) {
+        (void)lv_sender_set_pipeline_profile(tx, cfg_.pipeline_profile);
         (void)lv_sender_set_stream_id(tx, lvsp_stream_id);
         (void)lv_sender_set_network_interfaces(
             tx,
@@ -754,6 +761,7 @@ void SenderSlotCoordinator::start_lvsp_push_tx_locked() {
             tx = nullptr;
         } else {
             (void)lv_sender_set_stream_id(tx, lvsp_stream_id);
+            (void)lv_sender_set_pipeline_profile(tx, cfg_.pipeline_profile);
         }
     }
 

@@ -125,6 +125,10 @@ typedef struct LvsSlotConfig {
     char     dest_ip[64];        /* default "127.0.0.1" or discovered Monitor IP */
     uint16_t dest_port;          /* default 5006 (Multi-Cam Demux) or 5000 (Direct) */
     uint16_t preferred_lvsp_port;/* default 5029 + slot_index */
+
+    /* ARCH-03 Pipeline Profile & Gimbal/Tripod Mode */
+    uint8_t  pipeline_profile;   /* 0 = STAGE_ULL (<=20 ms), 1 = BROADCAST_HQ (<=100 ms) */
+    uint8_t  gimbal_mode;        /* 0 = handheld/OIS, 1 = gimbal/tripod (no EIS crop) */
 } LvsSlotConfig;
 
 typedef struct LvsSlotStatus {

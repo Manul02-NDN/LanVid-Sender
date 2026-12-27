@@ -80,6 +80,8 @@ bool save_engine_config_file(const std::string& path, const LvsEngineConfig& cfg
             f << pfx << "on_air_kbps=" << s.on_air_kbps << "\n";
             f << pfx << "preview_kbps=" << s.preview_kbps << "\n";
             f << pfx << "auto_tally_bitrate=" << int(s.auto_tally_bitrate) << "\n";
+            f << pfx << "pipeline_profile=" << int(s.pipeline_profile) << "\n";
+            f << pfx << "gimbal_mode=" << int(s.gimbal_mode) << "\n";
             f << pfx << "gpu_device_index=" << s.gpu_device_index << "\n";
             f << pfx << "rotation_deg=" << s.rotation_deg << "\n";
             f << pfx << "mirror_horizontal=" << int(s.mirror_horizontal) << "\n";
@@ -137,6 +139,8 @@ bool load_engine_config_file(const std::string& path, LvsEngineConfig& inout_cfg
             else if (sk == "on_air_kbps") s.on_air_kbps = uint32_t(std::clamp(std::atoi(v.c_str()), 2000, 100000));
             else if (sk == "preview_kbps") s.preview_kbps = uint32_t(std::clamp(std::atoi(v.c_str()), 1500, 50000));
             else if (sk == "auto_tally_bitrate") s.auto_tally_bitrate = uint8_t(std::atoi(v.c_str()) != 0);
+            else if (sk == "pipeline_profile") s.pipeline_profile = uint8_t(std::atoi(v.c_str()) != 0);
+            else if (sk == "gimbal_mode") s.gimbal_mode = uint8_t(std::atoi(v.c_str()) != 0);
             else if (sk == "gpu_device_index") s.gpu_device_index = std::clamp(std::atoi(v.c_str()), -1, 15);
             else if (sk == "rotation_deg") s.rotation_deg = std::atoi(v.c_str());
             else if (sk == "mirror_horizontal") s.mirror_horizontal = uint8_t(std::atoi(v.c_str()) != 0);

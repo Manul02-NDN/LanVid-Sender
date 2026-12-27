@@ -1095,6 +1095,24 @@ void SenderApp::render_cameras_and_slots_tab(const StudioPalette& pal, ImVec2 po
             cfg_changed   = true;
             persist_now   = true;
         }
+        const char* prof_lbl[2] = {
+            lang_ == UiLang::Uk ? "Сцена / Ультранизька (<= 20 мс)" : "Stage ULL (<= 20 ms)",
+            lang_ == UiLang::Uk ? "Ефір HQ / Макс. якість (<= 100 мс)" : "Broadcast HQ (<= 100 ms)",
+        };
+        int prof_sel = (sc.pipeline_profile != 0u) ? 1 : 0;
+        if (studio_segmented("##lvsp_prof", prof_lbl, 2, &prof_sel, pal, 28.0f)) {
+            sc.pipeline_profile = uint8_t(prof_sel);
+            cfg_changed         = true;
+            persist_now         = true;
+        }
+        bool gimbal_on = (sc.gimbal_mode != 0u);
+        if (ImGui::Checkbox(lang_ == UiLang::Uk ? "На стабілізаторі / штативі (без EIS-кропу)"
+                                                : "Gimbal / Tripod (No EIS Crop)",
+                            &gimbal_on)) {
+            sc.gimbal_mode = gimbal_on ? 1u : 0u;
+            cfg_changed    = true;
+            persist_now    = true;
+        }
         ImGui::SetNextItemWidth(200.0f);
         if (ImGui::InputText(lang_ == UiLang::Uk ? "IP приймача (Monitor)" : "Receiver IP",
                              sc.dest_ip, sizeof(sc.dest_ip))) {
