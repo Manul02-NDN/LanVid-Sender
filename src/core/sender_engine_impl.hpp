@@ -177,6 +177,7 @@ private:
     static void ullc_on_stop_cb(const LV_UllcStopCmd* cmd, void* ud);
     static void ullc_on_cam_ctrl_cb(const LV_UllcCameraCtrlCmd* cmd, void* ud);
     static void ullc_on_color_ctrl_cb(const LV_UllcCameraColorCtrlCmd* cmd, void* ud);
+    static void ullc_on_tally_cb(const LV_UllcTallyUpdateCmd* cmd, void* ud);
     static void lvsp_tally_cb(const LV_TallyState* st, void* ud);
 
     int handle_ullc_start(const LV_UllcStartCmd& cmd, LV_UllcStartAck& out_ack);

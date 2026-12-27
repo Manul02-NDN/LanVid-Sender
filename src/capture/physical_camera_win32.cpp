@@ -270,6 +270,7 @@ private:
         long                 exp_base_stop = -5;
         long                 exp_min_stop  = -11;
         long                 exp_max_stop  = -1;
+        bool                 limited_range = false;
 
         void close() noexcept {
             if (async_cb) {
@@ -326,6 +327,12 @@ private:
             ses.stride = static_cast<int>(static_cast<INT32>(st_u32));
         } else {
             ses.stride = 0;
+        }
+        UINT32 nom_range = 0;
+        if (SUCCEEDED(cur_mt->GetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, &nom_range))) {
+            ses.limited_range = (nom_range == MFNominalRange_16_235);
+        } else {
+            ses.limited_range = false;
         }
         GUID sub{};
         if (SUCCEEDED(cur_mt->GetGUID(MF_MT_SUBTYPE, &sub))) {
@@ -915,7 +922,7 @@ private:
                             const uint8_t* uv = ptr + size_t(stride) * size_t(ses.height);
                             const uint8_t* last_uv_byte = uv + size_t(h / 2 - 1) * size_t(stride) + size_t(w);
                             if (uv >= mem_base && last_uv_byte <= mem_end) {
-                                yuv::nv12_to_i420(ptr, stride, uv, stride, w, h, frame);
+                                yuv::nv12_to_i420(ptr, stride, uv, stride, w, h, frame, ses.limited_range);
                                 ok_conv = true;
                             }
                         }
@@ -926,7 +933,7 @@ private:
                         if (stride >= w * 2) {
                             const uint8_t* last_byte = ptr + size_t(h - 1) * size_t(stride) + size_t(w) * 2u;
                             if (last_byte <= mem_end) {
-                                yuv::yuy2_to_i420(ptr, stride, w, h, frame);
+                                yuv::yuy2_to_i420(ptr, stride, w, h, frame, ses.limited_range);
                                 ok_conv = true;
                             }
                         }

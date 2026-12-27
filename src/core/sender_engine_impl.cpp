@@ -812,6 +812,10 @@ void SenderSlotCoordinator::start_ullc_standby_server_locked() {
             ullc_srv_,
             &SenderSlotCoordinator::ullc_on_color_ctrl_cb,
             this);
+        lv_ullc_cam_server_set_tally_callback(
+            ullc_srv_,
+            &SenderSlotCoordinator::ullc_on_tally_cb,
+            this);
         const LV_UllcPhysColorTelemetry init_ct = build_lvsp_phys_color_telemetry();
         (void)lv_ullc_cam_server_update_phys_color_state(ullc_srv_, &init_ct, 0);
         active_ullc_srv_.store(ullc_srv_, std::memory_order_release);
@@ -833,6 +837,16 @@ void SenderSlotCoordinator::ullc_on_cam_ctrl_cb(const LV_UllcCameraCtrlCmd* cmd,
 }
 void SenderSlotCoordinator::ullc_on_color_ctrl_cb(const LV_UllcCameraColorCtrlCmd* cmd, void* ud) {
     if (cmd && ud) static_cast<SenderSlotCoordinator*>(ud)->handle_ullc_color_ctrl(*cmd);
+}
+void SenderSlotCoordinator::ullc_on_tally_cb(const LV_UllcTallyUpdateCmd* cmd, void* ud) {
+    if (!cmd || !ud) return;
+    auto* self = static_cast<SenderSlotCoordinator*>(ud);
+    const uint64_t now_ms = steady_now_ms();
+    if (self->tally_watchdog_.on_update(cmd->tally_state, now_ms)) {
+        LV_DIAG_COUNTER_INC(LV_DIAG_CTR_TALLY_CHANGES);
+        LV_DIAG_RECORD(uint32_t(self->slot_index_ + 1), LV_DIAG_DOM_TALLY, LV_DIAG_EVT_TALLY_CHANGE,
+                       int64_t(cmd->tally_state), int64_t(cmd->lease_epoch));
+    }
 }
 void SenderSlotCoordinator::lvsp_tally_cb(const LV_TallyState* st, void* ud) {
     if (!st || !ud) return;
@@ -1307,6 +1321,18 @@ void SenderSlotCoordinator::tick_maintenance(uint64_t now_ms) {
         if (lvsp_tx_) {
             LV_StreamStats lvs{};
             if (lv_sender_get_stream_stats(lvsp_tx_, &lvs) == LV_OK) {
+                // Symmetric Return 3-State Tally polled directly from the media TX UDP socket (no :5022 needed)
+                uint8_t sym_state = 0u;
+                uint64_t sym_age_ms = 0u;
+                if (lv_sender_get_tally_state(lvsp_tx_, &sym_state, &sym_age_ms) == 1 &&
+                    sym_age_ms < TallyWatchdog::kDefaultTimeoutMs) {
+                    const uint64_t rx_ms = (now_ms >= sym_age_ms) ? (now_ms - sym_age_ms) : now_ms;
+                    if (tally_watchdog_.on_update(sym_state, rx_ms)) {
+                        LV_DIAG_COUNTER_INC(LV_DIAG_CTR_TALLY_CHANGES);
+                        LV_DIAG_RECORD(uint32_t(slot_index_ + 1), LV_DIAG_DOM_TALLY, LV_DIAG_EVT_TALLY_CHANGE,
+                                       int64_t(sym_state), 0);
+                    }
+                }
                 bool wd_tripped = false;
                 const uint8_t resolved_tally = tally_watchdog_.evaluate(now_ms, &wd_tripped);
                 if (wd_tripped) {
