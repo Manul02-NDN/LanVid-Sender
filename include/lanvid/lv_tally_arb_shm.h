@@ -58,10 +58,13 @@ extern "C" {
 #define LV_TALLY_SHM_NAME_POSIX         "/LanVidTallyArb_v1"
 
 #define LV_TALLY_ARB_MAGIC              0x31564252414C544CULL /* "LTLARBV1" */
-#define LV_TALLY_ARB_VERSION            1u
+#define LV_TALLY_ARB_VERSION            2u
 #define LV_TALLY_MAX_STREAMS            32u
+#define LV_TALLY_VCAM_FLAG_OBS_ONLY     0x80u /* Bit7 on CTRL_VCAM: pulled ONLY by obs64.exe */
+#define LV_TALLY_REC_SYNC_FLAG          0x40u /* Optional REC trigger bit */
 
 #define LV_TALLY_STALE_TIMEOUT_NS       1500000000ULL /* 1500 ms */
+#define LV_TALLY_VCAM_PULL_TIMEOUT_NS    600000000ULL /*  600 ms */
 #define LV_TALLY_CAMERA_WATCHDOG_NS     3000000000ULL /* 3000 ms */
 #define LV_TALLY_PGM_TO_PVW_HOLDOFF_NS   400000000ULL /*  400 ms */
 #define LV_TALLY_ANCHOR_COOLDOWN_NS      500000000ULL /*  500 ms */
@@ -77,7 +80,8 @@ typedef enum LvTallyControllerId {
     LV_TALLY_CTRL_MONITOR  = 1,
     LV_TALLY_CTRL_INTERCOM = 2,
     LV_TALLY_CTRL_MANUAL   = 3,
-    LV_TALLY_CTRL_COUNT    = 4
+    LV_TALLY_CTRL_VCAM     = 4,
+    LV_TALLY_CTRL_COUNT    = 5
 } LvTallyControllerId;
 
 /* ---- Shared Memory Layout ---- */
@@ -92,7 +96,7 @@ typedef struct LvTallyControllerSlot {
     uint64_t heartbeat_ns;
     uint32_t pid;
     uint32_t reserved;
-    uint8_t  stream_tally[LV_TALLY_MAX_STREAMS]; /* 0=STANDBY, 1=PREVIEW, 2=PROGRAM */
+    uint8_t  stream_tally[LV_TALLY_MAX_STREAMS]; /* 0=STANDBY, 1=PREVIEW, 2=PROGRAM (+ VCAM flags) */
 } LvTallyControllerSlot;
 
 typedef struct LvTallyArbShm {
@@ -106,9 +110,9 @@ typedef struct LvTallyArbShm {
     LvTallyControllerSlot controllers[LV_TALLY_CTRL_COUNT];
 } LvTallyArbShm;
 
-LV_TALLY_STATIC_ASSERT(sizeof(LvTallyStreamSlot)     == 8u,  lv_tally_stream_slot_8b);
-LV_TALLY_STATIC_ASSERT(sizeof(LvTallyControllerSlot) == 56u, lv_tally_controller_slot_56b);
-LV_TALLY_STATIC_ASSERT(sizeof(LvTallyArbShm)         == 512u, lv_tally_arb_shm_512b);
+LV_TALLY_STATIC_ASSERT(sizeof(LvTallyStreamSlot)     == 8u,   lv_tally_stream_slot_8b);
+LV_TALLY_STATIC_ASSERT(sizeof(LvTallyControllerSlot) == 56u,  lv_tally_controller_slot_56b);
+LV_TALLY_STATIC_ASSERT(sizeof(LvTallyArbShm)         == 568u, lv_tally_arb_shm_568b);
 
 /* ---- Atomic & SeqLock Primitives ---- */
 
@@ -307,37 +311,73 @@ LV_TALLY_INLINE uint8_t lv_tally_clamp_state(uint8_t v) {
     return (v > (uint8_t)LV_TALLY_PROGRAM) ? (uint8_t)LV_TALLY_PROGRAM : v;
 }
 
+LV_TALLY_INLINE uint32_t lv_tally_arb_slot_for_stream(LvTallyArbShm* shm, uint32_t stream_id) {
+    uint32_t i;
+    if (!shm || stream_id == 0u) return 0u;
+    for (i = 0u; i < LV_TALLY_MAX_STREAMS; ++i) {
+        if (shm->streams[i].stream_id == stream_id) return i;
+    }
+    /* Prefer deterministic direct slot for small stream_id 1..32 if free */
+    if (stream_id >= 1u && stream_id <= LV_TALLY_MAX_STREAMS && shm->streams[stream_id - 1u].stream_id == 0u) {
+        uint32_t s = stream_id - 1u;
+        shm->streams[s].stream_id = stream_id;
+        shm->streams[s].slot_idx = s;
+        if (s + 1u > shm->stream_count) shm->stream_count = s + 1u;
+        return s;
+    }
+    for (i = 0u; i < LV_TALLY_MAX_STREAMS; ++i) {
+        if (shm->streams[i].stream_id == 0u) {
+            shm->streams[i].stream_id = stream_id;
+            shm->streams[i].slot_idx = i;
+            if (i + 1u > shm->stream_count) shm->stream_count = i + 1u;
+            return i;
+        }
+    }
+    return stream_id % LV_TALLY_MAX_STREAMS;
+}
+
 LV_TALLY_INLINE uint8_t lv_tally_arb_resolve_stream(const LvTallyArbShm* snap,
                                                     uint32_t slot_idx,
                                                     uint64_t now_ns) {
-    int obs_fresh, mon_fresh, icm_fresh, man_fresh;
-    uint8_t obs_v, mon_v, icm_v, man_v;
+    int obs_fresh, mon_fresh, icm_fresh, man_fresh, vcam_fresh;
+    uint8_t obs_v, mon_v, icm_v, man_v, vcam_raw, vcam_v;
+    int vcam_obs_only;
 
     if (!snap || slot_idx >= LV_TALLY_MAX_STREAMS) {
         return (uint8_t)LV_TALLY_STANDBY;
     }
 
-    obs_fresh = lv_tally_ctrl_is_fresh(&snap->controllers[LV_TALLY_CTRL_OBS], now_ns);
-    mon_fresh = lv_tally_ctrl_is_fresh(&snap->controllers[LV_TALLY_CTRL_MONITOR], now_ns);
-    icm_fresh = lv_tally_ctrl_is_fresh(&snap->controllers[LV_TALLY_CTRL_INTERCOM], now_ns);
-    man_fresh = lv_tally_ctrl_is_fresh(&snap->controllers[LV_TALLY_CTRL_MANUAL], now_ns);
+    obs_fresh  = lv_tally_ctrl_is_fresh(&snap->controllers[LV_TALLY_CTRL_OBS], now_ns);
+    mon_fresh  = lv_tally_ctrl_is_fresh(&snap->controllers[LV_TALLY_CTRL_MONITOR], now_ns);
+    icm_fresh  = lv_tally_ctrl_is_fresh(&snap->controllers[LV_TALLY_CTRL_INTERCOM], now_ns);
+    man_fresh  = lv_tally_ctrl_is_fresh(&snap->controllers[LV_TALLY_CTRL_MANUAL], now_ns);
+    vcam_fresh = lv_tally_ctrl_is_fresh(&snap->controllers[LV_TALLY_CTRL_VCAM], now_ns);
 
-    obs_v = obs_fresh ? lv_tally_clamp_state(snap->controllers[LV_TALLY_CTRL_OBS].stream_tally[slot_idx]) : 0u;
-    mon_v = mon_fresh ? lv_tally_clamp_state(snap->controllers[LV_TALLY_CTRL_MONITOR].stream_tally[slot_idx]) : 0u;
-    icm_v = icm_fresh ? lv_tally_clamp_state(snap->controllers[LV_TALLY_CTRL_INTERCOM].stream_tally[slot_idx]) : 0u;
-    man_v = man_fresh ? lv_tally_clamp_state(snap->controllers[LV_TALLY_CTRL_MANUAL].stream_tally[slot_idx]) : 0u;
+    obs_v = obs_fresh ? lv_tally_clamp_state((uint8_t)(snap->controllers[LV_TALLY_CTRL_OBS].stream_tally[slot_idx] & 0x03u)) : 0u;
+    mon_v = mon_fresh ? lv_tally_clamp_state((uint8_t)(snap->controllers[LV_TALLY_CTRL_MONITOR].stream_tally[slot_idx] & 0x03u)) : 0u;
+    icm_v = icm_fresh ? lv_tally_clamp_state((uint8_t)(snap->controllers[LV_TALLY_CTRL_INTERCOM].stream_tally[slot_idx] & 0x03u)) : 0u;
+    man_v = man_fresh ? lv_tally_clamp_state((uint8_t)(snap->controllers[LV_TALLY_CTRL_MANUAL].stream_tally[slot_idx] & 0x03u)) : 0u;
+
+    vcam_raw = vcam_fresh ? snap->controllers[LV_TALLY_CTRL_VCAM].stream_tally[slot_idx] : 0u;
+    vcam_obs_only = ((vcam_raw & LV_TALLY_VCAM_FLAG_OBS_ONLY) != 0u) ? 1 : 0;
+    /* External VCam pull (Zoom/Teams/Chrome/vMix) OR OBS without obs-lanvid plugin -> active VCam state (PROGRAM=2).
+     * When pulled ONLY by obs64.exe while CTRL_OBS (obs_tally_bridge) is fresh, defer strictly to CTRL_OBS scene state! */
+    vcam_v = (vcam_obs_only && obs_fresh) ? 0u : lv_tally_clamp_state((uint8_t)(vcam_raw & 0x03u));
 
     if (obs_fresh) {
-        /* OBS Supremacy: PGM is determined strictly by max(OBS, MANUAL); Monitor/Intercom cap at PVW(1). */
+        /* OBS Supremacy + External VCam On-Air: PGM is max(OBS, MANUAL, external VCAM); Monitor/Intercom cap at PVW(1). */
         uint8_t pgm_auth = (obs_v > man_v) ? obs_v : man_v;
-        uint8_t other = (mon_v > icm_v) ? mon_v : icm_v;
-        uint8_t other_pvw = (other > (uint8_t)LV_TALLY_PREVIEW) ? (uint8_t)LV_TALLY_PREVIEW : other;
+        uint8_t other, other_pvw;
+        if (vcam_v > pgm_auth) pgm_auth = vcam_v;
+        other = (mon_v > icm_v) ? mon_v : icm_v;
+        other_pvw = (other > (uint8_t)LV_TALLY_PREVIEW) ? (uint8_t)LV_TALLY_PREVIEW : other;
         return (pgm_auth > other_pvw) ? pgm_auth : other_pvw;
     }
 
-    /* OBS offline/stale: deterministic max across fresh MANUAL, MONITOR, INTERCOM */
+    /* OBS offline/stale: deterministic max across fresh MANUAL, VCAM, MONITOR, INTERCOM */
     {
         uint8_t m = man_v;
+        if (vcam_v > m) m = vcam_v;
         if (mon_v > m) m = mon_v;
         if (icm_v > m) m = icm_v;
         return m;
