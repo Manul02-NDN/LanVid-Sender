@@ -168,6 +168,13 @@ int main(int argc, char** argv) {
     Win32D3d11Host d3d;
     const SDL_PropertiesID props = SDL_GetWindowProperties(win);
     HWND hwnd = static_cast<HWND>(SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+    if (hwnd) {
+        HINSTANCE hi = GetModuleHandleW(nullptr);
+        if (HICON hb = static_cast<HICON>(LoadImageW(hi, L"IDI_ICON1", IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR)))
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hb));
+        if (HICON hs = static_cast<HICON>(LoadImageW(hi, L"IDI_ICON1", IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR)))
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hs));
+    }
     if (hwnd && d3d.init(hwnd, init_w, init_h)) {
         use_d3d11 = true;
     }
