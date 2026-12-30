@@ -123,4 +123,30 @@ if(LVS_BUILD_TESTS)
   )
   lvs_configure_target(test_sender_ui_glyph_coverage)
   add_test(NAME test_sender_ui_glyph_coverage COMMAND test_sender_ui_glyph_coverage)
+
+  set(LVS_MULTIVIEW_TEST_SOURCES
+    ${CMAKE_SOURCE_DIR}/tests/test_sender_multiview_add_camera.cpp
+    app/preview_texture.cpp
+    app/sender_app.cpp
+    theme/studio_theme.cpp
+  )
+  if(LVS_BUILD_SHARED)
+    list(APPEND LVS_MULTIVIEW_TEST_SOURCES "${CMAKE_SOURCE_DIR}/src/config/sender_config_store.cpp")
+  endif()
+  add_executable(test_sender_multiview_add_camera ${LVS_MULTIVIEW_TEST_SOURCES})
+  target_include_directories(test_sender_multiview_add_camera PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_SOURCE_DIR}/include"
+    "${CMAKE_SOURCE_DIR}/src"
+  )
+  if(LVS_BUILD_SHARED)
+    target_link_libraries(test_sender_multiview_add_camera PRIVATE lanvid_sender_core lvs_imgui SDL3::SDL3)
+    target_compile_definitions(test_sender_multiview_add_camera PRIVATE LVS_USE_SHARED=1)
+  else()
+    target_link_libraries(test_sender_multiview_add_camera PRIVATE lanvid_sender_core_static lvs_imgui SDL3::SDL3)
+  endif()
+  lvs_configure_target(test_sender_multiview_add_camera)
+  lvs_apply_runtime_rpath(test_sender_multiview_add_camera)
+  lvs_copy_windows_runtime_dlls(test_sender_multiview_add_camera)
+  add_test(NAME test_sender_multiview_add_camera COMMAND test_sender_multiview_add_camera)
 endif()

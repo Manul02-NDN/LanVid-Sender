@@ -154,7 +154,40 @@ void SenderApp::set_d3d11_context(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
 }
 #endif
 
+void SenderApp::init_headless_for_test(const std::vector<LvsPhysicalCameraInfo>& fake_cams) {
+    window_             = nullptr;
+    renderer_           = nullptr;
+    ephemeral_          = true;
+    headless_test_mode_ = true;
+    theme_              = UiThemeMode::Dark;
+    lang_               = UiLang::Uk;
+    theme_dirty_        = true;
+    tab_                = SenderTab::LiveGrid;
+    grid_mode_          = GridViewMode::Grid3x3;
+    popup_slot_         = -1;
+    pending_open_add_camera_popup_ = false;
+    quick_assign_popup_open_       = false;
+    cfg_                = lvs::SenderEngine::default_config();
+    for (int i = 0; i < LVS_MAX_SLOTS; ++i) {
+        cfg_.slots[i].enabled = 0u;
+        cfg_.slots[i].video_device_id[0] = '\0';
+        statuses_[size_t(i)] = LvsSlotStatus{};
+    }
+    hw_cameras_ = fake_cams;
+}
+
+bool SenderApp::slot_enabled_for_test(int slot_idx) const noexcept {
+    if (slot_idx < 0 || slot_idx >= LVS_MAX_SLOTS) return false;
+    return cfg_.slots[slot_idx].enabled != 0u;
+}
+
+std::string SenderApp::slot_device_id_for_test(int slot_idx) const {
+    if (slot_idx < 0 || slot_idx >= LVS_MAX_SLOTS) return {};
+    return std::string(cfg_.slots[slot_idx].video_device_id);
+}
+
 void SenderApp::request_hardware_refresh_async() {
+    if (headless_test_mode_) return;
     bool expected = false;
     if (!hw_refresh_in_flight_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         return;
@@ -465,19 +498,28 @@ void SenderApp::tick_and_render(uint64_t now_ms) {
     poll_async_results(now_ms);
 
     // 1. Update all 9 preview textures directly onto GPU
-    for (int i = 0; i < LVS_MAX_SLOTS; ++i) {
+    if (!headless_test_mode_) {
+        for (int i = 0; i < LVS_MAX_SLOTS; ++i) {
 #if defined(_WIN32)
-        if (d3d_dev_ && d3d_ctx_) {
-            textures_[size_t(i)].update_d3d11(d3d_dev_, d3d_ctx_, engine_, i);
-            continue;
-        }
+            if (d3d_dev_ && d3d_ctx_) {
+                textures_[size_t(i)].update_d3d11(d3d_dev_, d3d_ctx_, engine_, i);
+                continue;
+            }
 #endif
-        textures_[size_t(i)].update_sdl(renderer_, engine_, i);
-    }
+            if (renderer_) {
+                textures_[size_t(i)].update_sdl(renderer_, engine_, i);
+            }
+        }
 
-    // 2. Refresh telemetry & history
-    statuses_ = engine_.all_slot_statuses();
-    tel_      = engine_.telemetry();
+        // 2. Refresh telemetry & history
+        statuses_ = engine_.all_slot_statuses();
+        tel_      = engine_.telemetry();
+    } else {
+        for (int i = 0; i < LVS_MAX_SLOTS; ++i) {
+            statuses_[size_t(i)].enabled = cfg_.slots[i].enabled;
+            copy_cstr(statuses_[size_t(i)].camera_name, sizeof(statuses_[size_t(i)].camera_name), cfg_.slots[i].camera_name);
+        }
+    }
     if (now_ms >= last_tel_poll_ms_ + 500ull) {
         last_tel_poll_ms_ = now_ms;
         hist_mbps_.push_back(tel_.total_bitrate_mbps);
@@ -695,13 +737,38 @@ void SenderApp::render_live_grid_tab(const StudioPalette& pal, ImVec2 canvas_pos
         }
     }
 
+    // Open Quick Camera Assignment Popup in the EXACT SAME root ID stack as BeginPopup!
+    if (pending_open_add_camera_popup_) {
+        ImGui::OpenPopup("##QuickAssignCamPopup");
+        pending_open_add_camera_popup_ = false;
+    }
+
     // Quick Camera Assignment Popup for empty/clicked tiles
+    quick_assign_popup_open_ = false;
     if (ImGui::BeginPopup("##QuickAssignCamPopup")) {
+        quick_assign_popup_open_ = true;
         const int target_slot = std::clamp(popup_slot_, 0, LVS_MAX_SLOTS - 1);
         ImGui::Text(lang_ == UiLang::Uk ? "Оберіть фізичну камеру для Слота %d:" : "Assign physical camera to Slot %d:",
                     target_slot + 1);
         ImGui::Separator();
-        for (const auto& cam : hw_cameras_) {
+        const bool hw_busy = hw_refresh_in_flight_.load(std::memory_order_acquire);
+        if (hw_cameras_.empty()) {
+            ImGui::TextColored(pal.text_muted, "%s",
+                               hw_busy
+                                   ? (lang_ == UiLang::Uk ? "Пошук фізичних камер…" : "Scanning physical cameras…")
+                                   : (lang_ == UiLang::Uk ? "Фізичних камер не знайдено" : "No physical cameras found"));
+            if (!hw_busy && ImGui::Selectable(lang_ == UiLang::Uk ? "↻ Оновити список камер" : "↻ Refresh camera list")) {
+                request_hardware_refresh_async();
+            }
+            if (ImGui::Selectable(lang_ == UiLang::Uk ? "Відкрити «Камери та Слоти» →" : "Open Cameras & Slots →")) {
+                inspect_slot_ = target_slot;
+                tab_          = SenderTab::CamerasAndSlots;
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        for (size_t ci = 0; ci < hw_cameras_.size(); ++ci) {
+            const auto& cam = hw_cameras_[ci];
+            ImGui::PushID(int(ci));
             bool used_elsewhere = false;
             int used_slot       = -1;
             for (int s = 0; s < LVS_MAX_SLOTS; ++s) {
@@ -722,6 +789,7 @@ void SenderApp::render_live_grid_tab(const StudioPalette& pal, ImVec2 canvas_pos
                 assign_device_to_slot(target_slot, cam.device_id, cam.friendly_name, now_ms);
                 ImGui::CloseCurrentPopup();
             }
+            ImGui::PopID();
         }
         if (cfg_.slots[target_slot].enabled) {
             ImGui::Separator();
@@ -781,6 +849,13 @@ void SenderApp::render_single_tile(int slot_idx, ImVec2 p0, ImVec2 p1, bool is_s
 
     // 3. Empty Slot Card vs Live HUD Controls
     if (!st.enabled) {
+        if (is_solo) {
+            const char* back_lbl = (lang_ == UiLang::Uk) ? "← Сітка 3×3" : "← 3×3 Grid";
+            ImGui::SetCursorScreenPos(ImVec2(p0.x + 10.0f, p0.y + 10.0f));
+            if (studio_pill_button("##back_grid_empty", back_lbl, pal.hud_scrim, pal.text_primary, &pal.border, 28.0f)) {
+                grid_mode_ = GridViewMode::Grid3x3;
+            }
+        }
         char slot_hdr[32]{};
         std::snprintf(slot_hdr, sizeof(slot_hdr),
                       lang_ == UiLang::Uk ? "КАМЕРА %d" : "CAMERA %d", slot_idx + 1);
@@ -794,8 +869,8 @@ void SenderApp::render_single_tile(int slot_idx, ImVec2 p0, ImVec2 p1, bool is_s
         ImGui::SetCursorScreenPos(ImVec2(cx - bw * 0.5f, cy - 2.0f));
         if (studio_pill_button("##add_cam", add_lbl, pal.btn_secondary_bg, pal.text_primary, &pal.border, 30.0f, bw)) {
             request_hardware_refresh_async();
-            popup_slot_ = slot_idx;
-            ImGui::OpenPopup("##QuickAssignCamPopup");
+            popup_slot_                    = slot_idx;
+            pending_open_add_camera_popup_ = true;
         }
         ImGui::PopID();
         return;
@@ -834,6 +909,7 @@ void SenderApp::render_single_tile(int slot_idx, ImVec2 p0, ImVec2 p1, bool is_s
     }
     const bool gear_hovered = ImGui::IsItemHovered();
 
+    bool back_hovered = false;
     if (is_solo) {
         const char* back_lbl = (lang_ == UiLang::Uk) ? "← Сітка 3×3" : "← 3×3 Grid";
         ImGui::SetCursorScreenPos(ImVec2(p0.x + 10.0f, p0.y + 10.0f));
@@ -841,11 +917,12 @@ void SenderApp::render_single_tile(int slot_idx, ImVec2 p0, ImVec2 p1, bool is_s
             grid_mode_        = GridViewMode::Grid3x3;
             child_btn_clicked = true;
         }
+        back_hovered = ImGui::IsItemHovered();
     }
 
     // Tile body click -> expand to Solo (or return to 3x3 on double-click)
     const bool any_popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
-    if (!any_popup && !child_btn_clicked && !tx_hovered && !gear_hovered) {
+    if (!any_popup && !child_btn_clicked && !tx_hovered && !gear_hovered && !back_hovered && !ImGui::IsAnyItemHovered()) {
         ImGui::SetCursorScreenPos(p0);
         if (ImGui::InvisibleButton("##tile_body", ImVec2(p1.x - p0.x, p1.y - p0.y))) {
             if (!is_solo) {

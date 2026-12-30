@@ -50,6 +50,13 @@ public:
     void handle_sdl_event(const SDL_Event& ev, uint64_t now_ms);
     void tick_and_render(uint64_t now_ms);
 
+    // Headless UI test hooks (no background hardware/network threads)
+    void init_headless_for_test(const std::vector<LvsPhysicalCameraInfo>& fake_cams);
+    bool slot_enabled_for_test(int slot_idx) const noexcept;
+    std::string slot_device_id_for_test(int slot_idx) const;
+    int popup_slot_for_test() const noexcept { return popup_slot_; }
+    bool quick_assign_popup_open_for_test() const noexcept { return quick_assign_popup_open_; }
+
 private:
     void request_hardware_refresh_async();
     void request_discovery_scan_async();
@@ -96,6 +103,9 @@ private:
     int           solo_slot_   = 0;
     int           inspect_slot_= 0;
     int           popup_slot_  = -1;
+    bool          pending_open_add_camera_popup_ = false;
+    bool          quick_assign_popup_open_       = false;
+    bool          headless_test_mode_            = false;
 
     lvs::SenderEngine                             engine_;
     LvsEngineConfig                               cfg_{};
