@@ -55,6 +55,12 @@ private:
     void request_discovery_scan_async();
     void poll_async_results(uint64_t now_ms);
     void export_diagnostics_report(uint64_t now_ms);
+    void open_preset_dialog(uint64_t now_ms);
+    void save_preset_dialog(uint64_t now_ms, bool force_save_as);
+    bool load_preset_from_path(const std::string& utf8_path, uint64_t now_ms);
+    void open_presets_folder(uint64_t now_ms);
+    void update_window_title() const;
+    void* native_window_hwnd() const noexcept;
     void assign_device_to_slot(int slot_idx, const std::string& device_id, const std::string& friendly_name,
                                uint64_t now_ms);
     void clear_slot(int slot_idx, uint64_t now_ms);
@@ -111,6 +117,8 @@ private:
     uint64_t            toast_until_ms_   = 0;
     bool                toast_err_        = false;
     bool                cfg_save_pending_ = false;
+    std::string         active_preset_path_;
+    std::string         active_preset_name_;
 
     // Async background workers (zero UI-thread blocking for HW enum, LAN discovery, engine start/stop)
     std::mutex                        async_mu_;

@@ -67,6 +67,7 @@ set_target_properties(lanvid_sender_core_static PROPERTIES
 target_include_directories(lanvid_sender_core_static
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../sdk-win64/include>
     $<INSTALL_INTERFACE:include>
   PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -79,6 +80,9 @@ target_link_libraries(lanvid_sender_core_static
     ${LVS_PLATFORM_LIBS}
     ${_LVS_ULLC_LIB}
 )
+if(WIN32)
+  target_link_libraries(lanvid_sender_core_static PUBLIC shell32 ole32 uuid)
+endif()
 if(_LVS_ULLC_LIB)
   target_compile_definitions(lanvid_sender_core_static PRIVATE LVS_HAS_ULLC_TX=1)
 endif()
@@ -101,6 +105,7 @@ if(LVS_BUILD_SHARED)
   target_include_directories(lanvid_sender_core
     PUBLIC
       $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../sdk-win64/include>
       $<INSTALL_INTERFACE:include>
     PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -113,6 +118,9 @@ if(LVS_BUILD_SHARED)
       ${LVS_PLATFORM_LIBS}
       ${_LVS_ULLC_LIB}
   )
+  if(WIN32)
+    target_link_libraries(lanvid_sender_core PUBLIC shell32 ole32 uuid)
+  endif()
   if(_LVS_ULLC_LIB)
     target_compile_definitions(lanvid_sender_core PRIVATE LVS_HAS_ULLC_TX=1)
   endif()
@@ -149,6 +157,14 @@ if(LVS_BUILD_TESTS)
   lvs_copy_windows_runtime_dlls(test_sender_9streams)
   add_test(NAME test_sender_9streams COMMAND test_sender_9streams WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   set_tests_properties(test_sender_9streams PROPERTIES TIMEOUT 90)
+
+  add_executable(test_sender_cyrillic_paths_and_zero_cwd_writes tests/test_sender_cyrillic_paths_and_zero_cwd_writes.cpp)
+  target_include_directories(test_sender_cyrillic_paths_and_zero_cwd_writes PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(test_sender_cyrillic_paths_and_zero_cwd_writes PRIVATE lanvid_sender_core_static)
+  lvs_configure_target(test_sender_cyrillic_paths_and_zero_cwd_writes)
+  lvs_apply_runtime_rpath(test_sender_cyrillic_paths_and_zero_cwd_writes)
+  lvs_copy_windows_runtime_dlls(test_sender_cyrillic_paths_and_zero_cwd_writes)
+  add_test(NAME test_sender_cyrillic_paths_and_zero_cwd_writes COMMAND test_sender_cyrillic_paths_and_zero_cwd_writes WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 
   add_executable(test_sender_stress tests/test_sender_stress.cpp)
   target_include_directories(test_sender_stress PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

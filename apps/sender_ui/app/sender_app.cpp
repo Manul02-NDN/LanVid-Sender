@@ -7,7 +7,18 @@
 #include <cstring>
 #include <ctime>
 
+#include <filesystem>
+
+#include <lanvid/fs_utf8.hpp>
+#include <lanvid/native_dialogs.hpp>
+#include "config/sender_config_store.hpp"
 #include "lanvid/lv_diag_flight_recorder.h"
+#if defined(_WIN32)
+#include <shellapi.h>
+#ifdef small
+#undef small
+#endif
+#endif
 
 namespace lvs::ui {
 
@@ -222,21 +233,119 @@ void SenderApp::poll_async_results(uint64_t now_ms) {
     }
 }
 
-void SenderApp::export_diagnostics_report(uint64_t now_ms) {
-    char dir[LV_DIAG_PATH_MAX]{};
-    lv_diag_default_storage_dir(dir, sizeof(dir));
-    char path[LV_DIAG_PATH_MAX]{};
-    const unsigned long long ts = static_cast<unsigned long long>(std::time(nullptr));
+void* SenderApp::native_window_hwnd() const noexcept {
 #if defined(_WIN32)
-    std::snprintf(path, sizeof(path), "%s\\lanvid_sender_%llu.lvdiag", dir, ts);
-#else
-    std::snprintf(path, sizeof(path), "%s/lanvid_sender_%llu.lvdiag", dir, ts);
+    if (window_) {
+        return SDL_GetPointerProperty(SDL_GetWindowProperties(window_),
+                                      SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+    }
 #endif
+    return nullptr;
+}
+
+void SenderApp::update_window_title() const {
+    if (!window_) return;
+    std::string title = "LanVid Sender";
+    if (!active_preset_name_.empty()) title += " — " + active_preset_name_;
+    SDL_SetWindowTitle(window_, title.c_str());
+}
+
+bool SenderApp::load_preset_from_path(const std::string& utf8_path, uint64_t now_ms) {
+    if (utf8_path.empty()) return false;
+    LvsEngineConfig next = cfg_;
+    if (!lvs::load_engine_config_file(utf8_path, next)) {
+        show_toast(lang_ == UiLang::Uk ? "Не вдалося відкрити профіль трансляції" : "Failed to open preset", now_ms, true);
+        return false;
+    }
+    cfg_ = next;
+    for (int i = 0; i < LVS_MAX_SLOTS; ++i) {
+        engine_.configure_slot(i, cfg_.slots[i]);
+        textures_[size_t(i)].clear();
+    }
+    active_preset_path_ = utf8_path;
+    active_preset_name_ = lanvid::fs::path_to_utf8(lanvid::fs::utf8_to_path(utf8_path).filename());
+    update_window_title();
+    if (!ephemeral_) (void)engine_.save_config();
+    show_toast((lang_ == UiLang::Uk ? "Профіль завантажено: " : "Preset loaded: ") + active_preset_name_, now_ms);
+    return true;
+}
+
+void SenderApp::open_preset_dialog(uint64_t now_ms) {
+    const auto dir = lanvid::fs::user_documents_dir("LanVid Sender/Presets");
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const std::string chosen = lanvid::fs::native_open_file_dialog(
+        native_window_hwnd(),
+        lang_ == UiLang::Uk ? "Відкрити профіль трансляції (.lvsend)" : "Open Sender Preset (.lvsend)",
+        lanvid::fs::path_to_utf8(dir),
+        { { "LanVid Sender Preset (*.lvsend;*.json;*.ini)", "*.lvsend;*.json;*.ini" } },
+        "lvsend");
+    if (ImGui::GetCurrentContext()) { ImGui::GetIO().AddMouseButtonEvent(0, false); ImGui::GetIO().AddMouseButtonEvent(1, false); }
+    if (!chosen.empty()) load_preset_from_path(chosen, now_ms);
+}
+
+void SenderApp::save_preset_dialog(uint64_t now_ms, bool force_save_as) {
+    std::string out_path = active_preset_path_;
+    if (force_save_as || out_path.empty()) {
+        const auto dir = lanvid::fs::user_documents_dir("LanVid Sender/Presets");
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        const std::string def_name = active_preset_name_.empty() ? "Studio_TX.lvsend" : active_preset_name_;
+        out_path = lanvid::fs::native_save_file_dialog(
+            native_window_hwnd(),
+            lang_ == UiLang::Uk ? "Зберегти профіль трансляції як…" : "Save Sender Preset As…",
+            lanvid::fs::path_to_utf8(dir),
+            def_name,
+            { { "LanVid Sender Preset (*.lvsend)", "*.lvsend" }, { "JSON (*.json)", "*.json" } },
+            "lvsend");
+        if (ImGui::GetCurrentContext()) { ImGui::GetIO().AddMouseButtonEvent(0, false); ImGui::GetIO().AddMouseButtonEvent(1, false); }
+        if (out_path.empty()) return;
+    }
+    if (lvs::save_engine_config_file(out_path, cfg_)) {
+        active_preset_path_ = out_path;
+        active_preset_name_ = lanvid::fs::path_to_utf8(lanvid::fs::utf8_to_path(out_path).filename());
+        update_window_title();
+        show_toast((lang_ == UiLang::Uk ? "Профіль збережено: " : "Preset saved: ") + active_preset_name_, now_ms);
+    } else {
+        show_toast(lang_ == UiLang::Uk ? "Помилка збереження профілю" : "Failed to save preset", now_ms, true);
+    }
+}
+
+void SenderApp::open_presets_folder(uint64_t now_ms) {
+    const auto dir = lanvid::fs::user_documents_dir("LanVid Sender/Presets");
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+#if defined(_WIN32)
+    const std::wstring wdir = lanvid::fs::utf8_to_wide(lanvid::fs::path_to_utf8(dir));
+    ::ShellExecuteW(static_cast<HWND>(native_window_hwnd()), L"open", wdir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    show_toast(lang_ == UiLang::Uk ? "Відкрито папку профілів" : "Opened presets folder", now_ms);
+#else
+    (void)now_ms;
+#endif
+}
+
+void SenderApp::export_diagnostics_report(uint64_t now_ms) {
+    const auto dir = lanvid::fs::user_documents_dir("LanVid Sender/Diagnostics");
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const unsigned long long ts = static_cast<unsigned long long>(std::time(nullptr));
+    char def_name[64]{};
+    std::snprintf(def_name, sizeof(def_name), "lanvid_sender_%llu.lvdiag", ts);
+    const std::string out_path = lanvid::fs::native_save_file_dialog(
+        native_window_hwnd(),
+        lang_ == UiLang::Uk ? "Експорт діагностики (.lvdiag)" : "Export Diagnostics (.lvdiag)",
+        lanvid::fs::path_to_utf8(dir),
+        def_name,
+        { { "LanVid Diagnostics (*.lvdiag)", "*.lvdiag" } },
+        "lvdiag");
+    if (ImGui::GetCurrentContext()) { ImGui::GetIO().AddMouseButtonEvent(0, false); ImGui::GetIO().AddMouseButtonEvent(1, false); }
+    if (out_path.empty()) return;
+
     char extra[256]{};
     std::snprintf(extra, sizeof(extra),
                   "active_slots=%d,streaming=%d,bitrate_mbps=%.2f,gpus=%d",
                   tel_.active_slots, tel_.streaming_slots, tel_.total_bitrate_mbps, tel_.gpu_count);
-    if (lv_diag_export_report(path, extra)) {
+    if (lv_diag_export_report(out_path.c_str(), extra)) {
         show_toast(lang_ == UiLang::Uk ? "Діагностику збережено (.lvdiag)" : "Diagnostics exported (.lvdiag)",
                    now_ms, false);
     } else {
@@ -313,10 +422,23 @@ void SenderApp::show_toast(const std::string& msg, uint64_t now_ms, bool is_err)
 }
 
 void SenderApp::handle_sdl_event(const SDL_Event& ev, uint64_t now_ms) {
+    if (ev.type == SDL_EVENT_DROP_FILE && ev.drop.data && *ev.drop.data) {
+        const std::string dropped(ev.drop.data);
+        std::string ext = lanvid::fs::path_to_utf8(lanvid::fs::utf8_to_path(dropped).extension());
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        if (ext == ".lvsend" || ext == ".json" || ext == ".ini") {
+            load_preset_from_path(dropped, now_ms);
+        }
+        return;
+    }
     if (ev.type != SDL_EVENT_KEY_DOWN || ev.key.repeat) return;
     if (ImGui::GetIO().WantTextInput) return;
 
     const SDL_Keycode key = ev.key.key;
+    const bool mod_cmd = (ev.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0;
+    const bool mod_shift = (ev.key.mod & SDL_KMOD_SHIFT) != 0;
+    if (mod_cmd && key == SDLK_O) { open_preset_dialog(now_ms); return; }
+    if (mod_cmd && key == SDLK_S) { save_preset_dialog(now_ms, mod_shift); return; }
     if (key == SDLK_F || key == SDLK_F11) {
         set_fullscreen(!fullscreen_);
     } else if (key == SDLK_ESCAPE) {
@@ -444,7 +566,39 @@ void SenderApp::render_top_bar(const StudioPalette& pal, uint64_t now_ms) {
                       lang_ == UiLang::Uk ? "ОЧІКУВАННЯ КАМЕР" : "IDLE");
     }
 
-    ImGui::SetCursorScreenPos(ImVec2(p0.x + 174.0f, p0.y + 13.0f));
+    // Visible Top-Bar File Menu ("Файли ▾") right after brand title
+    ImGui::SetCursorScreenPos(ImVec2(p0.x + 168.0f, p0.y + 13.0f));
+    if (studio_pill_button("##sender_files_btn", lang_ == UiLang::Uk ? "Файли ▾" : "Files ▾",
+                           pal.bg_pill_track, pal.text_primary, &pal.border, 28.0f)) {
+        ImGui::OpenPopup("##sender_files_menu");
+    }
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 9.0f));
+    if (ImGui::BeginPopup("##sender_files_menu")) {
+        const bool uk = (lang_ == UiLang::Uk);
+        if (ImGui::MenuItem(uk ? "Відкрити профіль (.lvsend)…" : "Open Preset (.lvsend)…", "Ctrl+O")) {
+            open_preset_dialog(now_ms);
+        }
+        if (ImGui::MenuItem(uk ? "Зберегти профіль" : "Save Preset", "Ctrl+S")) {
+            save_preset_dialog(now_ms, false);
+        }
+        if (ImGui::MenuItem(uk ? "Зберегти профіль як…" : "Save Preset As…", "Ctrl+Shift+S")) {
+            save_preset_dialog(now_ms, true);
+        }
+        if (ImGui::MenuItem(uk ? "Відкрити папку профілів у Провіднику" : "Open Presets Folder in Explorer")) {
+            open_presets_folder(now_ms);
+        }
+        if (!active_preset_name_.empty()) {
+            ImGui::TextColored(pal.accent_blue_text, uk ? "  Профіль: %s" : "  Preset: %s", active_preset_name_.c_str());
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem(uk ? "Експорт діагностики (.lvdiag)…" : "Export Diagnostics (.lvdiag)…")) {
+            export_diagnostics_report(now_ms);
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar();
+
+    ImGui::SetCursorScreenPos(ImVec2(p0.x + 256.0f, p0.y + 13.0f));
     const ImVec4 pill_bg = (tel_.streaming_slots > 0) ? pal.accent_red_bg
                          : (tx_enabled_cnt > 0)       ? pal.accent_green_bg
                                                       : pal.bg_pill_track;
@@ -457,7 +611,7 @@ void SenderApp::render_top_bar(const StudioPalette& pal, uint64_t now_ms) {
     const char* tab_uk[3] = {"Ефір 3×3", "Камери та Слоти", "Моніторинг"};
     const char* tab_en[3] = {"Live 3×3", "Cameras & Slots", "Monitoring"};
     int cur_tab = int(tab_);
-    const float center_x = std::max(p0.x + 410.0f, p0.x + vp->Size.x * 0.5f - 175.0f);
+    const float center_x = std::max(p0.x + 486.0f, p0.x + vp->Size.x * 0.5f - 175.0f);
     ImGui::SetCursorScreenPos(ImVec2(center_x, p0.y + 11.0f));
     if (studio_segmented("##main_tabs", lang_ == UiLang::Uk ? tab_uk : tab_en, 3, &cur_tab, pal, 32.0f)) {
         tab_ = static_cast<SenderTab>(cur_tab);
@@ -760,8 +914,8 @@ void SenderApp::render_cameras_and_slots_tab(const StudioPalette& pal, ImVec2 po
     ImGui::SameLine(left_w - 110.0f);
     const bool hw_busy = hw_refresh_in_flight_.load(std::memory_order_acquire);
     if (studio_pill_button("##refresh_hw",
-                           hw_busy ? (lang_ == UiLang::Uk ? "⟳ Пошук..." : "⟳ Scanning...")
-                                   : (lang_ == UiLang::Uk ? "⟳ Оновити" : "⟳ Refresh"),
+                           hw_busy ? (lang_ == UiLang::Uk ? "↻ Пошук…" : "↻ Scanning…")
+                                   : (lang_ == UiLang::Uk ? "↻ Оновити" : "↻ Refresh"),
                            pal.btn_secondary_bg, pal.text_primary, &pal.border, 26.0f, 92.0f) && !hw_busy) {
         request_hardware_refresh_async();
         show_toast(lang_ == UiLang::Uk ? "Оновлення списку пристроїв..." : "Refreshing device list...", now_ms);
@@ -1132,8 +1286,8 @@ void SenderApp::render_cameras_and_slots_tab(const StudioPalette& pal, ImVec2 po
         const bool disc_busy = discovery_in_flight_.load(std::memory_order_acquire);
         if (studio_pill_button("##scan_rx",
                                disc_busy
-                                   ? (lang_ == UiLang::Uk ? "🔍 Пошук у LAN..." : "🔍 Scanning LAN...")
-                                   : (lang_ == UiLang::Uk ? "🔍 Знайти приймачі LanVid у мережі" : "🔍 Scan LAN Receivers"),
+                                   ? (lang_ == UiLang::Uk ? "Пошук у LAN…" : "Scanning LAN…")
+                                   : (lang_ == UiLang::Uk ? "Знайти приймачі LanVid у мережі" : "Scan LAN Receivers"),
                                pal.accent_blue_bg, pal.accent_blue_text, nullptr, 26.0f) && !disc_busy) {
             request_discovery_scan_async();
         }

@@ -177,16 +177,51 @@ StudioFonts load_studio_fonts(float pixel_density) {
     ImGuiIO& io = ImGui::GetIO();
     io.Fonts->Clear();
 
-    const float density       = std::clamp(pixel_density, 1.0f, 3.0f);
-    const std::string fpath   = find_system_cyrillic_font();
-    static const ImWchar kRanges[] = {
-        0x0020, 0x00FF,
-        0x0400, 0x052F,
-        0x2000, 0x206F,
-        0x2190, 0x21FF,
-        0x25A0, 0x25FF,
-        0,
-    };
+    const float density     = std::clamp(pixel_density, 1.0f, 3.0f);
+    const std::string fpath = find_system_cyrillic_font();
+    std::string sym_path;
+#if defined(_WIN32)
+    {
+        std::error_code ec;
+        if (std::filesystem::exists("C:/Windows/Fonts/seguisym.ttf", ec)) sym_path = "C:/Windows/Fonts/seguisym.ttf";
+    }
+#endif
+    static ImVector<ImWchar> s_base_ranges;
+    static ImVector<ImWchar> s_sym_ranges;
+    if (s_base_ranges.empty()) {
+        static const ImWchar kExtra[] = {
+            0x00A0, 0x00FF,
+            0x0400, 0x052F,
+            0x2010, 0x205E,
+            0x2100, 0x218F,
+            0x2190, 0x21FF,
+            0x2200, 0x22FF,
+            0x2300, 0x23FF,
+            0x25A0, 0x25FF,
+            0x2600, 0x27BF,
+            0,
+        };
+        ImFontGlyphRangesBuilder bb;
+        bb.AddRanges(io.Fonts->GetGlyphRangesDefault());
+        bb.AddRanges(io.Fonts->GetGlyphRangesCyrillic());
+        bb.AddRanges(kExtra);
+        bb.BuildRanges(&s_base_ranges);
+
+        static const ImWchar kSymOnly[] = {
+            0x2010, 0x205E,
+            0x2100, 0x218F,
+            0x2190, 0x21FF,
+            0x2200, 0x22FF,
+            0x2300, 0x23FF,
+            0x25A0, 0x25FF,
+            0x2600, 0x27BF,
+            0,
+        };
+        ImFontGlyphRangesBuilder sb;
+        sb.AddRanges(kSymOnly);
+        sb.BuildRanges(&s_sym_ranges);
+    }
+
     auto add_f = [&](float px) -> ImFont* {
         ImFontConfig cfg;
         cfg.OversampleH       = 2;
@@ -194,7 +229,16 @@ StudioFonts load_studio_fonts(float pixel_density) {
         cfg.PixelSnapH        = true;
         cfg.RasterizerDensity = density;
         if (!fpath.empty()) {
-            if (ImFont* f = io.Fonts->AddFontFromFileTTF(fpath.c_str(), px, &cfg, kRanges)) {
+            if (ImFont* f = io.Fonts->AddFontFromFileTTF(fpath.c_str(), px, &cfg, s_base_ranges.Data)) {
+                if (!sym_path.empty()) {
+                    ImFontConfig scfg;
+                    scfg.MergeMode         = true;
+                    scfg.OversampleH       = 2;
+                    scfg.OversampleV       = 2;
+                    scfg.PixelSnapH        = true;
+                    scfg.RasterizerDensity = density;
+                    io.Fonts->AddFontFromFileTTF(sym_path.c_str(), px, &scfg, s_sym_ranges.Data);
+                }
                 return f;
             }
         }

@@ -64,6 +64,9 @@ set(LVS_UI_SOURCES
   app/sender_app.cpp
   theme/studio_theme.cpp
 )
+if(LVS_BUILD_SHARED)
+  list(APPEND LVS_UI_SOURCES "${CMAKE_SOURCE_DIR}/src/config/sender_config_store.cpp")
+endif()
 
 add_executable(lanvid_sender_app ${LVS_UI_SOURCES})
 if(WIN32)
@@ -103,3 +106,21 @@ endif()
 lvs_configure_target(lanvid_sender_app)
 lvs_apply_runtime_rpath(lanvid_sender_app)
 lvs_copy_windows_runtime_dlls(lanvid_sender_app)
+
+if(LVS_BUILD_TESTS)
+  add_executable(test_sender_ui_glyph_coverage
+    ${CMAKE_SOURCE_DIR}/tests/test_sender_ui_glyph_coverage.cpp
+    theme/studio_theme.cpp
+  )
+  target_include_directories(test_sender_ui_glyph_coverage PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_SOURCE_DIR}/include"
+    "${CMAKE_SOURCE_DIR}/src"
+  )
+  target_link_libraries(test_sender_ui_glyph_coverage PRIVATE lvs_imgui)
+  target_compile_definitions(test_sender_ui_glyph_coverage PRIVATE
+    LVS_SENDER_UI_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+  )
+  lvs_configure_target(test_sender_ui_glyph_coverage)
+  add_test(NAME test_sender_ui_glyph_coverage COMMAND test_sender_ui_glyph_coverage)
+endif()

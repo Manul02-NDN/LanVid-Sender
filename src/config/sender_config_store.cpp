@@ -1,5 +1,7 @@
 #include "config/sender_config_store.hpp"
 
+#include <lanvid/fs_utf8.hpp>
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -28,37 +30,20 @@ std::string trim(const std::string& s) {
 }  // namespace
 
 std::string resolve_default_sender_config_path() {
-#if defined(_WIN32)
-    if (const char* appdata = std::getenv("APPDATA"); appdata && *appdata) {
-        return std::string(appdata) + "\\LanVid\\lanvid_sender.ini";
-    }
-    return "lanvid_sender.ini";
-#elif defined(__APPLE__)
-    if (const char* home = std::getenv("HOME"); home && *home) {
-        return std::string(home) + "/Library/Application Support/LanVid/lanvid_sender.ini";
-    }
-    return "lanvid_sender.ini";
-#else
-    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
-        return std::string(xdg) + "/lanvid/lanvid_sender.ini";
-    }
-    if (const char* home = std::getenv("HOME"); home && *home) {
-        return std::string(home) + "/.config/lanvid/lanvid_sender.ini";
-    }
-    return "lanvid_sender.ini";
-#endif
+    const std::filesystem::path dir = lanvid::fs::user_appdata_dir("LanVid/LanVidSender");
+    return lanvid::fs::path_to_utf8(dir / "lanvid_sender.ini");
 }
 
 bool save_engine_config_file(const std::string& path, const LvsEngineConfig& cfg) {
     if (path.empty() || path == "none") return false;
     std::error_code ec;
-    const std::filesystem::path p(path);
+    const std::filesystem::path p = lanvid::fs::utf8_to_path(path);
     if (p.has_parent_path()) {
         std::filesystem::create_directories(p.parent_path(), ec);
     }
-    const std::filesystem::path tmp = p.string() + ".tmp";
+    const std::filesystem::path tmp = lanvid::fs::utf8_to_path(path + ".tmp");
     {
-        std::ofstream f(tmp, std::ios::trunc);
+        std::ofstream f = lanvid::fs::open_ofstream_utf8(path + ".tmp", std::ios::trunc);
         if (!f.is_open()) return false;
         f << "bind_nic_ip=" << cfg.bind_nic_ip << "\n";
         f << "secondary_nic_ip=" << cfg.secondary_nic_ip << "\n";
@@ -103,7 +88,17 @@ bool save_engine_config_file(const std::string& path, const LvsEngineConfig& cfg
 
 bool load_engine_config_file(const std::string& path, LvsEngineConfig& inout_cfg) {
     if (path.empty() || path == "none") return false;
-    std::ifstream f(path);
+    std::ifstream f = lanvid::fs::open_ifstream_utf8(path);
+#if defined(_WIN32)
+    if (!f.is_open() && path == resolve_default_sender_config_path()) {
+        PWSTR roaming = nullptr;
+        if (SUCCEEDED(::SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &roaming)) && roaming) {
+            std::filesystem::path legacy = std::filesystem::path(roaming) / L"LanVid" / L"lanvid_sender.ini";
+            ::CoTaskMemFree(roaming);
+            f.open(legacy);
+        }
+    }
+#endif
     if (!f.is_open()) return false;
 
     std::string line;
