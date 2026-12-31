@@ -37,6 +37,32 @@ int main() {
                    std::strcmp(loaded.slots[0].camera_name, "Камера_Ведучий_ЇЄҐ") == 0,
                "Sender preset roundtrip preserved Cyrillic camera_name and port")) return 1;
 
+    // BUG_13 Regression: Reject 0-byte, unrecognized truncated text, and 4 KB binary NUL garbage .lvsend without mutating inout_cfg
+    const std::string empty_lvsend = lanvid::fs::path_to_utf8(base / lanvid::fs::utf8_to_path("Порожній_0Б_ЇЄҐ.lvsend"));
+    const std::string trunc_lvsend = lanvid::fs::path_to_utf8(base / lanvid::fs::utf8_to_path("Обрізаний_ЇЄҐ.lvsend"));
+    const std::string bin_lvsend   = lanvid::fs::path_to_utf8(base / lanvid::fs::utf8_to_path("Сміття_4КБ_ЇЄҐ.lvsend"));
+    {
+        std::ofstream f0 = lanvid::fs::open_ofstream_utf8(empty_lvsend, std::ios::binary | std::ios::trunc);
+    }
+    {
+        std::ofstream f1 = lanvid::fs::open_ofstream_utf8(trunc_lvsend, std::ios::binary | std::ios::trunc);
+        f1 << "{\"version\":999,\"corrupt\":\"Їєґ_no_valid_keys\"";
+    }
+    {
+        std::ofstream f2 = lanvid::fs::open_ofstream_utf8(bin_lvsend, std::ios::binary | std::ios::trunc);
+        char garbage[256]{};
+        for (int i = 0; i < 256; ++i) garbage[i] = static_cast<char>((i * 73 + 19) & 0xFF);
+        garbage[17] = '\0';
+        f2.write(garbage, sizeof(garbage));
+    }
+    LvsEngineConfig untouched = loaded;
+    if (!check(!lvs::load_engine_config_file(empty_lvsend, untouched), "Reject 0-byte .lvsend")) return 1;
+    if (!check(!lvs::load_engine_config_file(trunc_lvsend, untouched), "Reject unrecognized truncated .lvsend")) return 1;
+    if (!check(!lvs::load_engine_config_file(bin_lvsend, untouched), "Reject binary NUL garbage .lvsend")) return 1;
+    if (!check(untouched.slots[0].dest_port == 5155 &&
+                   std::strcmp(untouched.slots[0].camera_name, "Камера_Ведучий_ЇЄҐ") == 0,
+               "Failed corrupt .lvsend loads must not mutate existing LvsEngineConfig")) return 1;
+
     // Verify default config path points to LocalAppData\LanVid\LanVidSender\ and zero files created in CWD
     const fs::path ro_cwd = fs::temp_directory_path(ec) / "lanvid_sender_ro_cwd_test";
     fs::remove_all(ro_cwd, ec);

@@ -88,21 +88,38 @@ bool save_engine_config_file(const std::string& path, const LvsEngineConfig& cfg
 
 bool load_engine_config_file(const std::string& path, LvsEngineConfig& inout_cfg) {
     if (path.empty() || path == "none") return false;
-    std::ifstream f = lanvid::fs::open_ifstream_utf8(path);
+    std::ifstream f = lanvid::fs::open_ifstream_utf8(path, std::ios::binary);
 #if defined(_WIN32)
     if (!f.is_open() && path == resolve_default_sender_config_path()) {
         PWSTR roaming = nullptr;
         if (SUCCEEDED(::SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &roaming)) && roaming) {
             std::filesystem::path legacy = std::filesystem::path(roaming) / L"LanVid" / L"lanvid_sender.ini";
             ::CoTaskMemFree(roaming);
-            f.open(legacy);
+            f.open(legacy, std::ios::binary);
         }
     }
 #endif
     if (!f.is_open()) return false;
 
+    f.seekg(0, std::ios::end);
+    const std::streamoff fsize = f.tellg();
+    if (fsize <= 0 || fsize > 1048576) return false;
+    f.seekg(0, std::ios::beg);
+
+    std::string raw(static_cast<size_t>(fsize), '\0');
+    if (!f.read(raw.data(), fsize)) return false;
+
+    for (unsigned char b : raw) {
+        if (b == 0u || b < 0x09u || (b > 0x0Du && b < 0x20u)) {
+            return false;
+        }
+    }
+
+    LvsEngineConfig parsed = inout_cfg;
+    size_t valid_keys = 0u;
+    std::istringstream iss(raw);
     std::string line;
-    while (std::getline(f, line)) {
+    while (std::getline(iss, line)) {
         line = trim(line);
         if (line.empty() || line[0] == '#') continue;
         const auto eq = line.find('=');
@@ -110,17 +127,23 @@ bool load_engine_config_file(const std::string& path, LvsEngineConfig& inout_cfg
         const std::string k = trim(line.substr(0, eq));
         const std::string v = trim(line.substr(eq + 1));
 
-        if (k == "bind_nic_ip") copy_str(inout_cfg.bind_nic_ip, sizeof(inout_cfg.bind_nic_ip), v);
-        else if (k == "secondary_nic_ip") copy_str(inout_cfg.secondary_nic_ip, sizeof(inout_cfg.secondary_nic_ip), v);
-        else if (k == "show_virtual_cameras") inout_cfg.show_virtual_cameras = uint8_t(std::atoi(v.c_str()) != 0);
-        else if (k == "enable_local_preview") inout_cfg.enable_local_preview = uint8_t(std::atoi(v.c_str()) != 0);
+        if (k == "bind_nic_ip") { copy_str(parsed.bind_nic_ip, sizeof(parsed.bind_nic_ip), v); ++valid_keys; }
+        else if (k == "secondary_nic_ip") { copy_str(parsed.secondary_nic_ip, sizeof(parsed.secondary_nic_ip), v); ++valid_keys; }
+        else if (k == "show_virtual_cameras") { parsed.show_virtual_cameras = uint8_t(std::atoi(v.c_str()) != 0); ++valid_keys; }
+        else if (k == "enable_local_preview") { parsed.enable_local_preview = uint8_t(std::atoi(v.c_str()) != 0); ++valid_keys; }
         else if (k.rfind("slot", 0) == 0) {
             const auto us = k.find('_');
             if (us == std::string::npos || us <= 4) continue;
+            bool digits_ok = true;
+            for (size_t di = 4u; di < us; ++di) {
+                if (k[di] < '0' || k[di] > '9') { digits_ok = false; break; }
+            }
+            if (!digits_ok) continue;
             const int si = std::atoi(k.substr(4, us - 4).c_str());
             if (si < 0 || si >= LVS_MAX_SLOTS) continue;
-            auto& s = inout_cfg.slots[si];
+            auto& s = parsed.slots[si];
             const std::string sk = k.substr(us + 1);
+            bool matched = true;
             if (sk == "enabled") s.enabled = uint8_t(std::atoi(v.c_str()) != 0);
             else if (sk == "auto_start_tx") s.auto_start_tx = uint8_t(std::atoi(v.c_str()) != 0);
             else if (sk == "protocol_mode") s.protocol_mode = uint8_t(std::clamp(std::atoi(v.c_str()), 0, 1));
@@ -144,8 +167,12 @@ bool load_engine_config_file(const std::string& path, LvsEngineConfig& inout_cfg
             else if (sk == "dest_ip") copy_str(s.dest_ip, sizeof(s.dest_ip), v);
             else if (sk == "dest_port") s.dest_port = uint16_t(std::clamp(std::atoi(v.c_str()), 1, 65535));
             else if (sk == "preferred_lvsp_port") s.preferred_lvsp_port = uint16_t(std::clamp(std::atoi(v.c_str()), 1024, 65535));
+            else matched = false;
+            if (matched) ++valid_keys;
         }
     }
+    if (valid_keys == 0u) return false;
+    inout_cfg = parsed;
     return true;
 }
 

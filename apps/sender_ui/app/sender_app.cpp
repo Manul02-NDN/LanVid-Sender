@@ -640,43 +640,78 @@ void SenderApp::render_top_bar(const StudioPalette& pal, uint64_t now_ms) {
     }
     ImGui::PopStyleVar();
 
-    ImGui::SetCursorScreenPos(ImVec2(p0.x + 256.0f, p0.y + 13.0f));
-    const ImVec4 pill_bg = (tel_.streaming_slots > 0) ? pal.accent_red_bg
-                         : (tx_enabled_cnt > 0)       ? pal.accent_green_bg
-                                                      : pal.bg_pill_track;
-    const ImVec4 pill_fg = (tel_.streaming_slots > 0) ? pal.accent_red
-                         : (tx_enabled_cnt > 0)       ? pal.accent_green_text
-                                                      : pal.text_secondary;
-    (void)studio_pill_button("##top_status", live_pill, pill_bg, pill_fg, nullptr, 28.0f);
+    float left_end_x = p0.x + 250.0f;
+    if (vp->Size.x >= 1220.0f) {
+        ImGui::SetCursorScreenPos(ImVec2(p0.x + 256.0f, p0.y + 13.0f));
+        const ImVec4 pill_bg = (tel_.streaming_slots > 0) ? pal.accent_red_bg
+                             : (tx_enabled_cnt > 0)       ? pal.accent_green_bg
+                                                          : pal.bg_pill_track;
+        const ImVec4 pill_fg = (tel_.streaming_slots > 0) ? pal.accent_red
+                             : (tx_enabled_cnt > 0)       ? pal.accent_green_text
+                                                          : pal.text_secondary;
+        (void)studio_pill_button("##top_status", live_pill, pill_bg, pill_fg, nullptr, 28.0f);
+        left_end_x = p0.x + 256.0f + ImGui::GetItemRectSize().x + 10.0f;
+    } else if (vp->Size.x >= 1040.0f) {
+        char short_pill[32]{};
+        std::snprintf(short_pill, sizeof(short_pill), "● %d/9",
+                      tel_.streaming_slots > 0 ? tel_.streaming_slots : tx_enabled_cnt);
+        ImGui::SetCursorScreenPos(ImVec2(p0.x + 252.0f, p0.y + 13.0f));
+        const ImVec4 pill_bg = (tel_.streaming_slots > 0) ? pal.accent_red_bg
+                             : (tx_enabled_cnt > 0)       ? pal.accent_green_bg
+                                                          : pal.bg_pill_track;
+        const ImVec4 pill_fg = (tel_.streaming_slots > 0) ? pal.accent_red
+                             : (tx_enabled_cnt > 0)       ? pal.accent_green_text
+                                                          : pal.text_secondary;
+        (void)studio_pill_button("##top_status", short_pill, pill_bg, pill_fg, nullptr, 28.0f);
+        left_end_x = p0.x + 252.0f + ImGui::GetItemRectSize().x + 8.0f;
+    }
+
+    // Reserve right controls boundary BEFORE placing center 3-tab switcher so they NEVER collide!
+    const bool show_lang  = (vp->Size.x >= 1020.0f);
+    const bool show_theme = (vp->Size.x >= 940.0f);
+    const float right_needed = 16.0f + 104.0f + 98.0f + (show_theme ? 74.0f : 0.0f) + (show_lang ? 46.0f : 0.0f);
+    const float right_limit_x = p1.x - right_needed - 10.0f;
 
     // Center 3-Tab Segmented Switcher
     const char* tab_uk[3] = {"Ефір 3×3", "Камери та Слоти", "Моніторинг"};
     const char* tab_en[3] = {"Live 3×3", "Cameras & Slots", "Monitoring"};
+    const char* tab_uk_compact[3] = {"Ефір", "Камери", "Мережа"};
+    const char* tab_en_compact[3] = {"Live", "Cams", "Stats"};
+    const bool compact_tabs = (right_limit_x - left_end_x < 336.0f);
+    const float est_tabs_w  = compact_tabs ? 228.0f : 334.0f;
     int cur_tab = int(tab_);
-    const float center_x = std::max(p0.x + 486.0f, p0.x + vp->Size.x * 0.5f - 175.0f);
+    const float ideal_cx = p0.x + vp->Size.x * 0.5f - est_tabs_w * 0.5f;
+    const float center_x = std::clamp(ideal_cx, left_end_x, std::max(left_end_x, right_limit_x - est_tabs_w));
     ImGui::SetCursorScreenPos(ImVec2(center_x, p0.y + 11.0f));
-    if (studio_segmented("##main_tabs", lang_ == UiLang::Uk ? tab_uk : tab_en, 3, &cur_tab, pal, 32.0f)) {
+    const char** tab_lbls = compact_tabs ? (lang_ == UiLang::Uk ? tab_uk_compact : tab_en_compact)
+                                         : (lang_ == UiLang::Uk ? tab_uk : tab_en);
+    if (studio_segmented("##main_tabs", tab_lbls, 3, &cur_tab, pal, 32.0f)) {
         tab_ = static_cast<SenderTab>(cur_tab);
     }
+    const float tabs_end_x = center_x + ImGui::GetItemRectSize().x;
 
     // Right Controls: Grid Layout + Start All / Stop All + Theme + Lang
     float rx = p1.x - 16.0f;
 
-    const char* lang_lbl = (lang_ == UiLang::Uk) ? "UK" : "EN";
-    rx -= 46.0f;
-    ImGui::SetCursorScreenPos(ImVec2(rx, p0.y + 13.0f));
-    if (studio_pill_button("##lang_btn", lang_lbl, pal.btn_secondary_bg, pal.text_primary, &pal.border, 28.0f, 42.0f)) {
-        lang_ = (lang_ == UiLang::Uk) ? UiLang::En : UiLang::Uk;
+    if (show_lang) {
+        const char* lang_lbl = (lang_ == UiLang::Uk) ? "UK" : "EN";
+        rx -= 46.0f;
+        ImGui::SetCursorScreenPos(ImVec2(rx, p0.y + 13.0f));
+        if (studio_pill_button("##lang_btn", lang_lbl, pal.btn_secondary_bg, pal.text_primary, &pal.border, 28.0f, 42.0f)) {
+            lang_ = (lang_ == UiLang::Uk) ? UiLang::En : UiLang::Uk;
+        }
     }
 
-    const char* thm_lbl = (theme_ == UiThemeMode::Dark)
-                              ? (lang_ == UiLang::Uk ? "Світла" : "Light")
-                              : (lang_ == UiLang::Uk ? "Темна" : "Dark");
-    rx -= 74.0f;
-    ImGui::SetCursorScreenPos(ImVec2(rx, p0.y + 13.0f));
-    if (studio_pill_button("##thm_btn", thm_lbl, pal.btn_secondary_bg, pal.text_primary, &pal.border, 28.0f, 68.0f)) {
-        theme_       = (theme_ == UiThemeMode::Dark) ? UiThemeMode::Light : UiThemeMode::Dark;
-        theme_dirty_ = true;
+    if (show_theme) {
+        const char* thm_lbl = (theme_ == UiThemeMode::Dark)
+                                  ? (lang_ == UiLang::Uk ? "Світла" : "Light")
+                                  : (lang_ == UiLang::Uk ? "Темна" : "Dark");
+        rx -= 74.0f;
+        ImGui::SetCursorScreenPos(ImVec2(rx, p0.y + 13.0f));
+        if (studio_pill_button("##thm_btn", thm_lbl, pal.btn_secondary_bg, pal.text_primary, &pal.border, 28.0f, 68.0f)) {
+            theme_       = (theme_ == UiThemeMode::Dark) ? UiThemeMode::Light : UiThemeMode::Dark;
+            theme_dirty_ = true;
+        }
     }
 
     const char* stop_lbl = (lang_ == UiLang::Uk) ? "■ Стоп усі" : "■ Stop All";
@@ -700,7 +735,7 @@ void SenderApp::render_top_bar(const StudioPalette& pal, uint64_t now_ms) {
         const char* g_uk[3] = {"3×3", "2×2", "Solo"};
         int gm              = int(grid_mode_);
         rx -= 176.0f;
-        if (rx > center_x + 340.0f) {
+        if (rx > tabs_end_x + 10.0f) {
             ImGui::SetCursorScreenPos(ImVec2(rx, p0.y + 12.0f));
             if (studio_segmented("##grid_mode", g_uk, 3, &gm, pal, 30.0f)) {
                 grid_mode_ = static_cast<GridViewMode>(gm);
