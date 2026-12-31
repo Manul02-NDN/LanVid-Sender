@@ -185,6 +185,16 @@ StudioFonts load_studio_fonts(float pixel_density) {
         std::error_code ec;
         if (std::filesystem::exists("C:/Windows/Fonts/seguisym.ttf", ec)) sym_path = "C:/Windows/Fonts/seguisym.ttf";
     }
+#elif defined(__APPLE__)
+    {
+        std::error_code ec;
+        if (std::filesystem::exists("/System/Library/Fonts/Apple Symbols.ttf", ec)) sym_path = "/System/Library/Fonts/Apple Symbols.ttf";
+    }
+#else
+    {
+        std::error_code ec;
+        if (std::filesystem::exists("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", ec)) sym_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+    }
 #endif
     static ImVector<ImWchar> s_base_ranges;
     static ImVector<ImWchar> s_sym_ranges;
