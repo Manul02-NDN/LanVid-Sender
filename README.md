@@ -1,32 +1,38 @@
-# LanVid Sender v3.1.0
+# LanVid Sender `v6.5.0` — 9-Канальний Передавач Камер, Карт Захоплення та Екрана (`ULLC v12.2` / `LVSP v1`)
 
-**LanVid Sender** is a cross-platform desktop multi-camera capture and ultra-low-latency LAN video/audio transmitter (`Windows`, `macOS`, `Linux`). It performs the studio counterpart to **LanVid Monitor** and **obs-lanvid**: capturing up to **9 simultaneous physical cameras or capture cards** (USB UVC webcams, HDMI/SDI capture devices, PTZ cameras) and broadcasting them across the network over **ULLC-HE v12.2** and **LVSP v1**.
+[![Suite Release](https://img.shields.io/badge/LanVid_Suite-v6.5.0-0A84FF?style=flat-square&logo=github)](https://github.com/Manul02-NDN/lanvid/releases/latest)
+[![Codec](https://img.shields.io/badge/ULLC_v12.2-Low--Latency_TX-2EA043?style=flat-square)](https://github.com/Manul02-NDN/ullc-codec)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
-## Key Capabilities
+> **English Summary:** **LanVid Sender** (shipped in **LanVid & CrossLink Studio Suite v6.5.0**) is a cross-platform (`Windows x64`, `macOS arm64`, `Linux x86_64`) multi-camera capture and ultra-low-latency LAN video/audio transmitter broadcasting up to **9 simultaneous physical HDMI/SDI/UVC capture sources or screen regions** over `ULLC v12.2` and `LVSP v1` directly to `obs-lanvid` and `LanVid Monitor`, complete with reverse 3-state `Tally`, companion 48 kHz stereo audio, Loopback Guard, and `SSE4.2+` CPU compatibility.
 
-- **Up to 9 Simultaneous Camera Transmitters (`3×3` / `2×2` / `Solo` Studio Grid)**:
-  - Asynchronous OS capture backends: **Windows Media Foundation** (`NV12` / `YUY2` / `RGB32` + `< 0.5 s` USB/HDMI Hot-Plug Auto-Reconnect + `IAMCameraControl` optical controls), **Linux V4L2** (`MMAP`), **macOS AVFoundation** (`NV12`), plus built-in **SMPTE HD Color Bars** studio test generator.
-  - Built-in **Loopback Guard**: automatically hides `LanVid Cam 1..9` virtual camera outputs by default to prevent accidental feedback loops when running on the same workstation as **LanVid Monitor**.
-- **Dual Native LanVid Protocols**:
-  1. **`ULLC-HE v12.2` Auto-Discovery Mode (`LVS_PROTO_ULLC_AUTO`)**:
-     - Each active slot advertises its own virtual LanVid camera over the process-wide `:5028` discovery multiplexer (`TCP 5029..5037`) and appears automatically in **OBS Studio (`obs-lanvid`)** and **LanVid Monitor (`3×3`)**.
-     - Multi-GPU Vulkan hardware encoding (`ULLC::desktop_tx`) automatically load-balances active camera slots across dual/multi-GPU workstations (e.g. `GPU1` + `GPU0`), with seamless CPU fallback.
-  2. **`LVSP v1 Push` Mode (`LVS_PROTO_LVSP_PUSH`)**:
-     - Direct low-latency UDP push (`DCT` / `HW H.264` / `HEVC` + 48 kHz Stereo PCM audio + reverse Studio Tally) to `LanVid Monitor` (`:5006` Multi-Cam Demux or `:5000` Direct).
-- **Per-Camera Companion Audio**:
-  - Windows WASAPI Shared 48 kHz Stereo capture (`AUTOCONVERTPCM`), automatic webcam/HDMI microphone matching, `-24..+24 dB` gain trim, Mute toggle, and live dBFS VU meters on every tile.
-- **Modular Architecture**:
-  - `lanvid_sender_core` (`include/lanvid_sender/sender_c_api.h` + C++20 `sender_engine.hpp`)
-  - `lanvid_sender_cli` (headless multi-camera transmitter & hardware probe CLI)
-  - `LanVidSender` (native `SDL3` + Windows `D3D11 ALLOW_TEARING` Studio UI with Dark/Light themes and `UK`/`EN` localization)
+**LanVid Sender** — студійний багатоканальний передавач фізичних камер (HDMI/SDI карти захоплення, USB UVC камери, PTZ) та екрана робочої станції по локальній мережі наднизької затримки зі складу **[LanVid & CrossLink Studio Suite v6.5.0](https://github.com/Manul02-NDN/lanvid/releases/latest)**.
 
-## Building
+---
 
-```bash
-cmake -S . -B build -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DLANVID_SDK_DIR=/path/to/lanvid-sdk \
-  -DULLC_CODEC_DIR=/path/to/ullc-codec
-cmake --build build --parallel
-ctest --test-dir build --output-on-failure
+## Завантаження готових інсталяторів (`Suite v6.5.0`)
+
+- **Windows x64 (`SSE4.2+` / `AVX2`):** **[`LanVid-Suite-Windows-x64-Setup.exe`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/LanVid-Suite-Windows-x64-Setup.exe)** (`LanVidSender.exe`, `lanvid_sender_core.dll`, `lanvid_sender_cli.exe`)
+- **macOS (`arm64`) / Linux (`x86_64`):** **[`LanVid-Suite-macOS.pkg`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/LanVid-Suite-macOS.pkg)** · **[`lanvid-suite_amd64.deb`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/lanvid-suite_amd64.deb)**
+
+---
+
+## Ключові можливості
+
+- **До 9 одночасних передавачів у сітці `3×3` / `2×2` / `Solo`:** асинхронне захоплення `Windows Media Foundation` (`NV12 / YUY2 / RGB32` із гарячим перепідключенням USB/HDMI `< 0.5 с`), `Linux V4L2 MMAP`, `macOS AVFoundation` та генератор тестових таблиць `SMPTE Color Bars`.
+- **Два нативні протоколи передачі (`ULLC v12.2 Auto-Discovery` та `LVSP v1 Push`):** автоматична поява кожного активного слота в **OBS Studio (`obs-lanvid`)** та **LanVid Monitor**, балансування кодування між кількома GPU з прозорим переходом на CPU `SSE4.2 / AVX2` на бюджетних машинах.
+- **Захист `Loopback Guard` та зворотний `Tally`:** автоматична фільтрація віртуальних камер `LanVid Cam 1..9` від випадкової петлі зворотного зв'язку, прийом статусу `STBY / PVW / PGM ON AIR` від OBS Studio та поканальний супровід 48 кГц стереозвуку з регулюванням чутливості й VU-метрами.
+- **Український та англійський інтерфейс:** миттєве додавання камер безпосередньо з головного мультиперегляду, темна й світла студійні теми, повна підтримка кириличних `UTF-16` конфігурацій (`lanvid::fs`).
+
+---
+
+## Збірка з вихідного коду
+
+```powershell
+cmake -S . -B build-win64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DLVS_BUILD_UI=ON
+cmake --build build-win64 --config Release --parallel
+ctest --test-dir build-win64 --output-on-failure
 ```
+
+## Ліцензія
+100% **[MIT License](LICENSE)**.
