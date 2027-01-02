@@ -1,16 +1,16 @@
-# LanVid Sender `v6.5.0` — 9-Канальний Передавач Камер, Карт Захоплення та Екрана (`ULLC v12.2` / `LVSP v1`)
+# LanVid Sender `v6.5.1` — 9-Канальний Передавач Камер, Карт Захоплення та Екрана (`ULLC v12.2` / `LVSP v1`)
 
-[![Suite Release](https://img.shields.io/badge/LanVid_Suite-v6.5.0-0A84FF?style=flat-square&logo=github)](https://github.com/Manul02-NDN/lanvid/releases/latest)
+[![Suite Release](https://img.shields.io/badge/LanVid_Suite-v6.5.1-0A84FF?style=flat-square&logo=github)](https://github.com/Manul02-NDN/lanvid/releases/latest)
 [![Codec](https://img.shields.io/badge/ULLC_v12.2-Low--Latency_TX-2EA043?style=flat-square)](https://github.com/Manul02-NDN/ullc-codec)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
-> **English Summary:** **LanVid Sender** (shipped in **LanVid & CrossLink Studio Suite v6.5.0**) is a cross-platform (`Windows x64`, `macOS arm64`, `Linux x86_64`) multi-camera capture and ultra-low-latency LAN video/audio transmitter broadcasting up to **9 simultaneous physical HDMI/SDI/UVC capture sources or screen regions** over `ULLC v12.2` and `LVSP v1` directly to `obs-lanvid` and `LanVid Monitor`, complete with reverse 3-state `Tally`, companion 48 kHz stereo audio, Loopback Guard, and `SSE4.2+` CPU compatibility.
+> **English Summary:** **LanVid Sender** (shipped in **LanVid & CrossLink Studio Suite v6.5.1**) is a cross-platform (`Windows x64`, `macOS arm64`, `Linux x86_64`) multi-camera capture and ultra-low-latency LAN video/audio transmitter broadcasting up to **9 simultaneous physical HDMI/SDI/UVC capture sources or screen regions** over `ULLC v12.2` and `LVSP v1` directly to `obs-lanvid` and `LanVid Monitor`, complete with reverse 3-state `Tally`, companion 48 kHz stereo audio, Loopback Guard, and `SSE4.2+` CPU compatibility.
 
-**LanVid Sender** — студійний багатоканальний передавач фізичних камер (HDMI/SDI карти захоплення, USB UVC камери, PTZ) та екрана робочої станції по локальній мережі наднизької затримки зі складу **[LanVid & CrossLink Studio Suite v6.5.0](https://github.com/Manul02-NDN/lanvid/releases/latest)**.
+**LanVid Sender** — студійний багатоканальний передавач фізичних камер (HDMI/SDI карти захоплення, USB UVC камери, PTZ) та екрана робочої станції по локальній мережі наднизької затримки зі складу **[LanVid & CrossLink Studio Suite v6.5.1](https://github.com/Manul02-NDN/lanvid/releases/latest)**.
 
 ---
 
-## Завантаження готових інсталяторів (`Suite v6.5.0`)
+## Завантаження готових інсталяторів (`Suite v6.5.1`)
 
 - **Windows x64 (`SSE4.2+` / `AVX2`):** **[`LanVid-Suite-Windows-x64-Setup.exe`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/LanVid-Suite-Windows-x64-Setup.exe)** (`LanVidSender.exe`, `lanvid_sender_core.dll`, `lanvid_sender_cli.exe`)
 - **macOS (`arm64`) / Linux (`x86_64`):** **[`LanVid-Suite-macOS.pkg`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/LanVid-Suite-macOS.pkg)** · **[`lanvid-suite_amd64.deb`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/lanvid-suite_amd64.deb)**
